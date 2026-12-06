@@ -858,7 +858,10 @@ function renderChecklist(a: {
     )
     for (const c of a.conflicts) {
       out.push(`  * ${c.label}`)
-      for (const v of c.versions) out.push(`      #${v.taskId} (${dateOnly(v.changedDate)}): ${v.value || "<no value>"}${v.latest ? "   <== USE THIS" : ""}`)
+      // The newest task itself may list several values — then nothing is "the" answer.
+      const latestCount = c.versions.filter((v) => v.latest).length
+      const mark = latestCount > 1 ? "   <== CHECK: this task gives more than one value" : "   <== USE THIS"
+      for (const v of c.versions) out.push(`      #${v.taskId} (${dateOnly(v.changedDate)}): ${v.value || "<no value>"}${v.latest ? mark : ""}`)
     }
     out.push("")
   }

@@ -144,6 +144,35 @@ export interface ExtractedSql {
   source: "description" | "comment" | "attachment"
 }
 
+/** Lower-case, without whitespace, quotes or backslashes — so formatting and JSON escaping don't matter when comparing. */
+const flatten = (s: unknown) =>
+  String(s ?? "")
+    .replace(/<[^>]*>/g, " ")
+    .toLowerCase()
+    .replace(/&quot;|&#39;|&apos;|&nbsp;/g, "")
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/[\s"'`\\]/g, "")
+
+/** Short words a model may fairly write for "enable" / "turn off" / a number without quoting the task. */
+const PLAIN_VALUE = /^(true|false|yes|no|on|off|enabled?|disabled?|-?\d+(\.\d+)?)$/
+
+/**
+ * Does the task text really contain this key (its full name or its last
+ * path segment, e.g. "EnableX" of "AppSettings:EnableX") and this value?
+ */
+export function isGrounded(flatTaskText: string, key: string, value: string): boolean {
+  const segments = key.split(/[:.>/]/).map((s) => s.trim()).filter(Boolean)
+  const last = flatten(segments[segments.length - 1] ?? key)
+  if (!last || !(flatTaskText.includes(flatten(key)) || flatTaskText.includes(last))) return false
+  const v = flatten(value)
+  if (!v || PLAIN_VALUE.test(v) || flatTaskText.includes(v)) return true
+  // A model may join several listed values ("A, B" / "A | B"): each part must be in the text.
+  const parts = value.split(/[,;|]/).map(flatten).filter(Boolean)
+  return parts.length > 1 && parts.every((p) => PLAIN_VALUE.test(p) || flatTaskText.includes(p))
+}
+
 const sourceOf = (v: unknown) => (v === "comment" || v === "attachment" ? v : "description")
 
 /**
@@ -160,6 +189,12 @@ export function normalizeExtraction(
     sqlScripts?: any[]
   }
   const titles = new Map(tasks.map((t) => [t.id, t.title]))
+  // One task can arrive split over several entries; join all of its text.
+  const textById = new Map<number, string>()
+  for (const t of tasks) {
+    const text = [t.title, t.description, ...(t.comments ?? []).map((c) => c.text)].join(" ")
+    textById.set(t.id, (textById.get(t.id) ?? "") + " " + flatten(text))
+  }
   const changes = (parsed.keyChanges ?? [])
     .filter((c) => c && c.key && titles.has(Number(c.taskId)))
     .map((c) => {
@@ -176,6 +211,10 @@ export function normalizeExtraction(
     // Drop empty keys and echoes where the "value" is just the key again
     // ("Recipient Address = Recipient Address") — small models invent those.
     .filter(({ c, key }) => key && String(c.value ?? "").trim().toLowerCase() !== key.toLowerCase())
+    // Grounding: a model sometimes invents keys or values that the task never
+    // mentions. Keep a key only if its name, and its value, really occur in
+    // the task's own text (description, comments, attached text files).
+    .filter(({ c, key }) => isGrounded(textById.get(Number(c.taskId)) ?? "", key, String(c.value ?? "")))
     .map(({ c, key, target }) => ({
       taskId: Number(c.taskId),
       taskTitle: titles.get(Number(c.taskId)) ?? "",
