@@ -173,7 +173,9 @@ export function normalizeExtraction(
       }
       return { c, key, target }
     })
-    .filter(({ key }) => key)
+    // Drop empty keys and echoes where the "value" is just the key again
+    // ("Recipient Address = Recipient Address") — small models invent those.
+    .filter(({ c, key }) => key && String(c.value ?? "").trim().toLowerCase() !== key.toLowerCase())
     .map(({ c, key, target }) => ({
       taskId: Number(c.taskId),
       taskTitle: titles.get(Number(c.taskId)) ?? "",

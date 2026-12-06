@@ -298,7 +298,7 @@ export function AzureTaskExportIsland({
                   <div className="flex flex-wrap items-center justify-end gap-2">
                     {progress?.phase === "ai" ? (
                       <button type="button" onClick={pack.skipAi} className="rounded-full bg-gray-100 px-3 py-1.5 hover:bg-gray-200">
-                        Skip Gemini
+                        Skip AI
                       </button>
                     ) : null}
                     <button type="button" onClick={pack.cancel} className="rounded-full bg-gray-100 px-3 py-1.5 hover:bg-gray-200">
@@ -483,6 +483,12 @@ function IdlePrompt({
   }
   const ollama = useOllama()
   const localReady = ollama.status?.state === "ready" && Boolean(ollama.model)
+  // Most people on the production site have no Ollama: then Local AI is
+  // shown as unavailable and Smart is used, without forgetting the saved
+  // choice (it comes back on a PC where Ollama runs).
+  const localUnavailable = !ollama.checking && !localReady
+  const activeMode = mode === "local" && localUnavailable ? "gemini" : mode
+  const [showSetup, setShowSetup] = React.useState(false)
   const range = hasDateRange ? rangeLabel.replace("_to_", " → ") : "All dates"
   const qa = useQaSheet(true)
   const qaReady = Boolean(qa.sheet) && !qa.setupRequired
@@ -542,15 +548,16 @@ function IdlePrompt({
         <SectionLabel>Mode</SectionLabel>
         <div className="grid grid-cols-3 gap-2">
           <ModeCard
-            active={mode === "gemini"}
+            active={activeMode === "gemini"}
             onClick={() => chooseMode("gemini")}
             icon={Sparkles}
             title="Smart"
             text="Gemini. Reads any wording; free key has daily limits."
           />
           <ModeCard
-            active={mode === "local"}
-            onClick={() => chooseMode("local")}
+            active={activeMode === "local"}
+            muted={localUnavailable}
+            onClick={() => (localUnavailable ? setShowSetup((v) => !v) : chooseMode("local"))}
             icon={Cpu}
             title="Local AI"
             text={
@@ -558,18 +565,18 @@ function IdlePrompt({
                 ? "Checking Ollama on this PC…"
                 : localReady
                   ? `Ollama · ${ollama.model}. No limits, runs on this PC.`
-                  : "Ollama on this PC — needs a one-time setup."
+                  : "Not available on this PC. Click to see how to set it up."
             }
           />
           <ModeCard
-            active={mode === "quick"}
+            active={activeMode === "quick"}
             onClick={() => chooseMode("quick")}
             icon={Zap}
             title="Quick"
             text="Standard patterns only. Instant."
           />
         </div>
-        {mode === "local" ? <LocalAiPanel ollama={ollama} /> : null}
+        {activeMode === "local" || (showSetup && localUnavailable) ? <LocalAiPanel ollama={ollama} /> : null}
         <label className="mt-2 flex cursor-pointer items-center justify-between gap-3 rounded-xl bg-gray-50 px-3 py-2.5 ring-1 ring-gray-200 hover:bg-gray-100">
           <span className="flex items-center gap-2">
             <Paperclip className="h-4 w-4 text-gray-500" />
@@ -585,9 +592,9 @@ function IdlePrompt({
         <button
           type="button"
           onClick={() =>
-            onStart(mode === "local" ? { mode: "local", model: ollama.model } : { mode })
+            onStart(activeMode === "local" ? { mode: "local", model: ollama.model } : { mode: activeMode })
           }
-          disabled={totalCount === 0 || !qaReady || (mode === "local" && !localReady)}
+          disabled={totalCount === 0 || !qaReady || (activeMode === "local" && !localReady)}
           className="group flex h-12 w-full items-center justify-center gap-2 rounded-2xl bg-gradient-to-r from-blue-500 via-indigo-500 to-violet-500 text-[15px] font-semibold text-white shadow-lg shadow-indigo-900/40 transition-all hover:brightness-110 active:scale-[0.99] disabled:opacity-50 disabled:hover:brightness-100"
         >
           <PackageOpen className="h-5 w-5 transition-transform group-hover:-translate-y-0.5" />
@@ -617,12 +624,15 @@ function SectionLabel({ children }: { children: React.ReactNode }) {
 
 function ModeCard({
   active,
+  muted,
   onClick,
   icon: Icon,
   title,
   text,
 }: {
   active: boolean
+  /** Shown greyed out (e.g. Local AI on a PC without Ollama). */
+  muted?: boolean
   onClick: () => void
   icon: React.ComponentType<{ className?: string }>
   title: string
@@ -637,6 +647,7 @@ function ModeCard({
       className={cn(
         "rounded-xl p-3 text-left ring-1 transition-colors",
         active ? "bg-indigo-50 ring-indigo-400" : "bg-gray-50 ring-gray-200 hover:bg-gray-100",
+        muted && !active && "opacity-60",
       )}
     >
       <span className="flex items-center justify-between">
