@@ -145,7 +145,7 @@ export interface ExtractedSql {
 }
 
 /** Lower-case, without whitespace, quotes or backslashes — so formatting and JSON escaping don't matter when comparing. */
-const flatten = (s: unknown) =>
+export const flatten = (s: unknown) =>
   String(s ?? "")
     .replace(/<[^>]*>/g, " ")
     .toLowerCase()

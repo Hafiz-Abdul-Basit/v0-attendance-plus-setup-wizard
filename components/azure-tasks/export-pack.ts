@@ -24,7 +24,7 @@
 import JSZip from "jszip"
 
 import { loadAiCache, saveAiCache } from "./ai-cache"
-import { ATTACHMENT_AUTHOR } from "@/lib/key-changes-ai"
+import { ATTACHMENT_AUTHOR, flatten } from "@/lib/key-changes-ai"
 import { localExtract } from "./local-extract"
 import { extractWithOllama, isTeamModel, modelLabel, OLLAMA_BATCH_CHARS, OLLAMA_BATCH_MAX_TASKS } from "./ollama"
 import type { AzureWorkItem } from "./types"
@@ -808,7 +808,7 @@ function buildAiBatches(
  * (a key, SQL, or an attachment) get a tick-box; the rest are summarised
  * as a count. Built locally — no extra Gemini request.
  */
-function renderChecklist(a: {
+export function renderChecklist(a: {
   texts: PackTaskText[]
   keyChanges: KeyChange[]
   sqlScripts: SqlScript[]
@@ -854,18 +854,22 @@ function renderChecklist(a: {
   }
   if (a.conflicts.length) {
     out.push(
-      "ATTENTION — same key set to DIFFERENT values in different tasks (the newest task wins; apply only that value):",
+      "ATTENTION — same key set to DIFFERENT values (the newest task / latest comment wins; apply only that value):",
     )
     for (const c of a.conflicts) {
       out.push(`  * ${c.label}`)
       // The newest task itself may list several values — then nothing is "the" answer.
       const latestCount = c.versions.filter((v) => v.latest).length
       const mark = latestCount > 1 ? "   <== CHECK: this task gives more than one value" : "   <== USE THIS"
-      for (const v of c.versions) out.push(`      #${v.taskId} (${dateOnly(v.changedDate)}): ${v.value || "<no value>"}${v.latest ? mark : ""}`)
+      for (const v of c.versions) {
+        const when = v.from.startsWith("comment") || v.from.startsWith("attachment") ? v.from : `task changed ${dateOnly(v.changedDate)}`
+        out.push(`      #${v.taskId} (${when}): ${v.value || "<no value>"}${v.latest ? mark : ""}`)
+      }
     }
     out.push("")
   }
   const latestTaskByKey = new Map(a.conflicts.map((c) => [c.id, c.latestTaskId]))
+  const conflictByKey = new Map(a.conflicts.map((c) => [c.id, c]))
   let listed = 0
   for (const t of ordered) {
     const keys = a.keyChanges.filter((c) => c.taskId === t.id)
@@ -883,7 +887,14 @@ function renderChecklist(a: {
       for (const c of keys) {
         const where = canon(c).heading
         const newer = latestTaskByKey.get(keyId(c))
-        const superseded = newer != null && newer !== t.id ? `   (superseded by #${newer} — skip)` : ""
+        const win = winningValue(conflictByKey.get(keyId(c)))
+        const mine = c.action === "remove" ? "<remove>" : c.value
+        const superseded =
+          newer != null && newer !== t.id
+            ? `   (superseded by #${newer} — skip)`
+            : win !== undefined && win.trim() !== mine.trim()
+              ? "   (older value — a later comment in this task changed it; skip)"
+              : ""
         out.push(`      [ ] ${c.action.toUpperCase()}  ${where} > ${c.key} = ${c.action === "remove" ? "<remove>" : c.value || "<no value>"}${superseded}`)
       }
     }
@@ -919,11 +930,30 @@ interface KeyConflict {
   id: string
   label: string
   latestTaskId: number
-  versions: Array<{ taskId: number; value: string; changedDate: string; latest: boolean }>
+  versions: Array<{ taskId: number; value: string; changedDate: string; from: string; latest: boolean }>
 }
 
-/** Keys that different tasks set to different values; the newest task wins. */
-function findKeyConflicts(changes: KeyChange[], texts: PackTaskText[]): KeyConflict[] {
+/**
+ * Where in its task a key change was written, and when — so that within one
+ * task a later comment beats the description and an earlier comment.
+ * Returns a sortable string: task changed date | 0 = description, 1 = comment | comment date.
+ */
+function changeWhen(c: KeyChange, text: PackTaskText | undefined): { order: string; from: string } {
+  const task = text?.changedDate ?? ""
+  const v = c.action === "remove" ? "" : flatten(c.value)
+  if (!text || !v) return { order: `${task}|0`, from: c.source }
+  const k = flatten(c.key.split(/[:.>/]/).pop() ?? c.key)
+  const comments = text.comments.map((m) => ({ date: m.date ?? "", flat: flatten(m.text), attached: m.author.startsWith(ATTACHMENT_AUTHOR) }))
+  let hits = comments.filter((m) => m.flat.includes(v) && m.flat.includes(k))
+  if (!hits.length && v.length > 5) hits = comments.filter((m) => m.flat.includes(v))
+  if (!hits.length) return { order: `${task}|0`, from: "description" }
+  const last = hits.reduce((a, b) => (b.date > a.date ? b : a))
+  return { order: `${task}|1|${last.date}`, from: `${last.attached ? "attachment" : "comment"} ${dateOnly(last.date)}` }
+}
+
+/** Keys set to different values (in different tasks, or within one task); the newest wins. */
+export function findKeyConflicts(changes: KeyChange[], texts: PackTaskText[]): KeyConflict[] {
+  const textById = new Map(texts.map((t) => [t.id, t]))
   const changed = new Map(texts.map((t) => [t.id, t.changedDate]))
   const groups = new Map<string, KeyChange[]>()
   for (const c of changes) groups.set(keyId(c), [...(groups.get(keyId(c)) ?? []), c])
@@ -931,23 +961,30 @@ function findKeyConflicts(changes: KeyChange[], texts: PackTaskText[]): KeyConfl
   for (const [id, items] of groups) {
     const values = new Set(items.map((c) => (c.action === "remove" ? "<remove>" : c.value.trim())))
     if (values.size < 2) continue
-    const sorted = [...items].sort(
-      (x, y) => (changed.get(x.taskId) ?? "").localeCompare(changed.get(y.taskId) ?? "") || x.taskId - y.taskId,
-    )
+    const timed = items.map((c) => ({ c, ...changeWhen(c, textById.get(c.taskId)) }))
+    const sorted = timed.sort((x, y) => x.order.localeCompare(y.order) || x.c.taskId - y.c.taskId)
     const newest = sorted[sorted.length - 1]
     out.push({
       id,
-      label: `${canon(newest).heading} › ${newest.key}`,
-      latestTaskId: newest.taskId,
-      versions: sorted.map((c) => ({
+      label: `${canon(newest.c).heading} › ${newest.c.key}`,
+      latestTaskId: newest.c.taskId,
+      versions: sorted.map(({ c, order, from }) => ({
         taskId: c.taskId,
         value: c.action === "remove" ? "<remove>" : c.value,
         changedDate: changed.get(c.taskId) ?? "",
-        latest: c.taskId === newest.taskId,
+        from,
+        // Same task and same place/time as the newest → a genuine tie, flagged CHECK.
+        latest: c.taskId === newest.c.taskId && order === newest.order,
       })),
     })
   }
   return out
+}
+
+/** The value a key should end up with (newest version), or undefined when there's no conflict / a tie. */
+function winningValue(cf: KeyConflict | undefined): string | undefined {
+  const latest = cf?.versions.filter((v) => v.latest) ?? []
+  return latest.length === 1 ? latest[0].value : undefined
 }
 
 /**
@@ -1055,6 +1092,7 @@ function formatKeyValue(raw: string): { inline: string | null; block: string[] }
 export function renderKeyChangesTxt(changes: KeyChange[], texts: PackTaskText[], rangeLabel?: string): string {
   if (!changes.length) return "No key changes found.\n"
   const changed = new Map(texts.map((t) => [t.id, t.changedDate]))
+  const conflicts = findKeyConflicts(changes, texts)
   const latest = new Map<string, KeyChange>()
   for (const c of changes) {
     const k = canon(c).id
@@ -1062,8 +1100,14 @@ export function renderKeyChangesTxt(changes: KeyChange[], texts: PackTaskText[],
     if (!prev || (changed.get(c.taskId) ?? "") > (changed.get(prev.taskId) ?? "")) latest.set(k, c)
   }
   const olderByKey = new Map<string, number[]>()
-  for (const cf of findKeyConflicts(changes, texts)) {
-    olderByKey.set(cf.id, cf.versions.filter((v) => !v.latest).map((v) => v.taskId))
+  for (const cf of conflicts) {
+    // Within the newest task, a later comment's value wins over the description's.
+    const win = winningValue(cf)
+    const pick = changes.find(
+      (c) => canon(c).id === cf.id && c.taskId === cf.latestTaskId && (c.action === "remove" ? "<remove>" : c.value) === win,
+    )
+    if (pick) latest.set(cf.id, pick)
+    olderByKey.set(cf.id, [...new Set(cf.versions.filter((v) => v.taskId !== cf.latestTaskId).map((v) => v.taskId))])
   }
 
   const groups = new Map<string, { head: string; items: Array<{ id: string; c: KeyChange }> }>()
