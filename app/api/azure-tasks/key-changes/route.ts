@@ -82,6 +82,36 @@ const isCooling = (model: string) => {
   return true
 }
 
+/**
+ * Every Gemini key configured. Free-tier quotas are per Google Cloud
+ * project, so keys from different projects add up: GEMINI_API_KEYS (or
+ * GEMINI_API_KEY) may hold several, comma-separated.
+ */
+function geminiKeys(): string[] {
+  const raw = [process.env.GEMINI_API_KEY, process.env.GEMINI_API_KEYS, process.env.GOOGLE_API_KEY].filter(Boolean).join(",")
+  return Array.from(new Set(raw.split(/[\s,]+/).map((k) => k.trim()).filter(Boolean)))
+}
+
+/** A candidate is "<key index>|<model>"; quotas and cool-downs are tracked per pair. */
+const pairKey = (pair: string) => Number(pair.split("|")[0])
+const pairModel = (pair: string) => pair.slice(pair.indexOf("|") + 1)
+const pairLabel = (pair: string, keyCount: number) =>
+  keyCount > 1 ? `key ${pairKey(pair) + 1}/${pairModel(pair)}` : pairModel(pair)
+
+const modelCacheByKey = new Map<string, { at: number; names: string[] }>()
+
+async function candidatePairs(keys: string[], primary?: string, fallback?: string): Promise<string[]> {
+  const pairs: string[] = []
+  for (let i = 0; i < keys.length; i++) {
+    modelCache = modelCacheByKey.get(keys[i]) ?? null
+    const models = await candidateModels(keys[i], primary, fallback)
+    modelCacheByKey.set(keys[i], modelCache ?? { at: 0, names: [] })
+    pairs.push(...models.map((m) => `${i}|${m}`))
+  }
+  const all = [workingModel, ...pairs].filter((p): p is string => Boolean(p) && pairKey(p as string) < keys.length)
+  return Array.from(new Set(all))
+}
+
 async function candidateModels(apiKey: string, primary?: string, fallback?: string): Promise<string[]> {
   const now = Date.now()
   if (!modelCache || now - modelCache.at > 60 * 60 * 1000) {
@@ -106,7 +136,7 @@ async function candidateModels(apiKey: string, primary?: string, fallback?: stri
     }
   }
   const listed = modelCache?.names?.length ? modelCache.names : STATIC_MODELS
-  const all = [workingModel, primary, fallback, ...listed].filter(Boolean) as string[]
+  const all = [primary, fallback, ...listed].filter(Boolean) as string[]
   return Array.from(new Set(all)).slice(0, 8)
 }
 
@@ -116,11 +146,12 @@ export async function GET() {
   if (!session?.user || !canAccessAzureTasks(session.user as any)) {
     return NextResponse.json({ error: "Forbidden" }, { status: 403 })
   }
-  const apiKey = process.env.GEMINI_API_KEY ?? process.env.GOOGLE_API_KEY
-  if (!apiKey) return NextResponse.json({ error: "GEMINI_API_KEY is not set" }, { status: 500 })
-  const models = await candidateModels(apiKey, process.env.GEMINI_MODEL, process.env.GEMINI_FALLBACK_MODEL)
+  const keys = geminiKeys()
+  if (keys.length === 0) return NextResponse.json({ error: "GEMINI_API_KEY is not set" }, { status: 500 })
+  const pairs = await candidatePairs(keys, process.env.GEMINI_MODEL, process.env.GEMINI_FALLBACK_MODEL)
   return NextResponse.json({
-    candidates: models,
+    keys: keys.length,
+    candidates: pairs.map((p) => pairLabel(p, keys.length)),
     working: workingModel,
     cooling: Array.from(cooldown.entries()).map(([m, c]) => ({ model: m, kind: c.kind, secondsLeft: Math.max(0, Math.round((c.until - Date.now()) / 1000)) })),
   })
@@ -132,8 +163,8 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: "Forbidden" }, { status: 403 })
   }
 
-  const apiKey = process.env.GEMINI_API_KEY ?? process.env.GOOGLE_API_KEY
-  if (!apiKey) {
+  const keys = geminiKeys()
+  if (keys.length === 0) {
     return NextResponse.json({ error: "GEMINI_API_KEY is not set" }, { status: 500 })
   }
 
@@ -199,10 +230,11 @@ export async function POST(req: Request) {
     },
   })
 
-  const call = (model: string) =>
-    fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
+  // `pair` is "<key index>|<model>" (see candidatePairs).
+  const call = (pair: string) =>
+    fetch(`https://generativelanguage.googleapis.com/v1beta/models/${pairModel(pair)}:generateContent`, {
       method: "POST",
-      headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
+      headers: { "Content-Type": "application/json", "x-goog-api-key": keys[pairKey(pair)] },
       body,
     })
 
@@ -247,11 +279,12 @@ export async function POST(req: Request) {
 
   // Walk the candidate models until one answers. Stay inside the 60s route budget.
   const started = Date.now()
-  const allCandidates = await candidateModels(apiKey, primary, fallback)
+  const allCandidates = await candidatePairs(keys, primary, fallback)
+  const label = (pair: string) => pairLabel(pair, keys.length)
   const candidates = allCandidates.filter((m) => !isCooling(m))
   const tried: string[] = allCandidates
     .filter((m) => isCooling(m))
-    .map((m) => `${m}: skipped (${cooldown.get(m)?.kind === "day" ? "daily quota used up" : "rate-limited"}, ~${Math.ceil(((cooldown.get(m)?.until ?? 0) - Date.now()) / 1000)}s left)`)
+    .map((m) => `${label(m)}: skipped (${cooldown.get(m)?.kind === "day" ? "daily quota used up" : "rate-limited"}, ~${Math.ceil(((cooldown.get(m)?.until ?? 0) - Date.now()) / 1000)}s left)`)
   let res: Response | null = null
   let failure: GeminiFailure | null = null
   let usedModel = ""
@@ -261,11 +294,11 @@ export async function POST(req: Request) {
       res = await call(model)
       if (res.ok) {
         workingModel = model
-        usedModel = model
+        usedModel = pairModel(model)
         break outer
       }
       failure = await readFailure(res)
-      tried.push(`${model}: ${failure.status}${failure.quota === "day" ? " daily quota used up" : failure.quota === "minute" ? " per-minute limit" : ""}`)
+      tried.push(`${label(model)}: ${failure.status}${failure.quota === "day" ? " daily quota used up" : failure.quota === "minute" ? " per-minute limit" : ""}`)
       // Per-minute limit with a short wait: wait once and retry the SAME model.
       const waitSec =
         failure.status === 429 && failure.quota !== "day"
@@ -299,7 +332,7 @@ export async function POST(req: Request) {
     const allDay = remaining.length > 0 && remaining.every((c) => c.kind === "day")
     return NextResponse.json(
       {
-        error: `Every Gemini model on this key is at its limit (${tried.join(" · ")}). Free-tier Flash models allow only ~20 requests/day and 5/minute (Flash-Lite ~500/day). Wait, or enable billing in Google AI Studio.`,
+        error: `Every Gemini model on ${keys.length > 1 ? `all ${keys.length} keys` : "this key"} is at its limit (${tried.join(" · ")}). Free-tier Flash models allow only ~20 requests/day and 5/minute (Flash-Lite ~500/day). Wait, or enable billing in Google AI Studio.`,
         retryable: !allDay,
         retryAfterSec: allDay ? null : soonest,
         quota: allDay ? "day" : "minute",
@@ -336,7 +369,8 @@ export async function POST(req: Request) {
       truncated: finish === "MAX_TOKENS",
       model: usedModel,
       // Seconds the client should leave between requests to stay under the free-tier per-minute limit.
-      gapSec: /lite/i.test(usedModel) ? 4 : 13,
+      // Several keys share the load, so the per-key minute limit is reached more slowly.
+      gapSec: Math.max(1, Math.ceil((/lite/i.test(usedModel) ? 4 : 13) / keys.length)),
     })
   } catch {
     return NextResponse.json({ error: "Gemini returned unparseable output (output too long?)" }, { status: 502 })
