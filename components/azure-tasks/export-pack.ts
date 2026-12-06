@@ -862,7 +862,9 @@ export function renderChecklist(a: {
       const latestCount = c.versions.filter((v) => v.latest).length
       const mark = latestCount > 1 ? "   <== CHECK: this task gives more than one value" : "   <== USE THIS"
       for (const v of c.versions) {
-        const when = v.from.startsWith("comment") || v.from.startsWith("attachment") ? v.from : `task changed ${dateOnly(v.changedDate)}`
+        // Within one task the description is the oldest place; between tasks the task date decides.
+        const sameTask = c.versions.every((x) => x.taskId === v.taskId)
+        const when = v.from.startsWith("comment") || v.from.startsWith("attachment") ? v.from : sameTask ? "description" : `task changed ${dateOnly(v.changedDate)}`
         out.push(`      #${v.taskId} (${when}): ${v.value || "<no value>"}${v.latest ? mark : ""}`)
       }
     }
