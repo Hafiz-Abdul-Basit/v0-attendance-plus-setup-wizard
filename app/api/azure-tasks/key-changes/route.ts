@@ -88,7 +88,15 @@ const isCooling = (model: string) => {
  * GEMINI_API_KEY) may hold several, comma-separated.
  */
 function geminiKeys(): string[] {
-  const raw = [process.env.GEMINI_API_KEY, process.env.GEMINI_API_KEYS, process.env.GOOGLE_API_KEY].filter(Boolean).join(",")
+  // GEMINI_API_KEYS may hold several comma-separated keys; GEMINI_API_KEYS_2,
+  // _3 … (one key each) are read too, which is easier to paste in Vercel.
+  const numbered = Object.keys(process.env)
+    .filter((k) => /^GEMINI_API_KEYS?_\d+$/.test(k))
+    .sort((a, b) => Number(a.split("_").pop()) - Number(b.split("_").pop()))
+    .map((k) => process.env[k])
+  const raw = [process.env.GEMINI_API_KEY, process.env.GEMINI_API_KEYS, ...numbered, process.env.GOOGLE_API_KEY]
+    .filter(Boolean)
+    .join(",")
   return Array.from(new Set(raw.split(/[\s,]+/).map((k) => k.trim()).filter(Boolean)))
 }
 
