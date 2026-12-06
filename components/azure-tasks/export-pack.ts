@@ -26,7 +26,7 @@ import JSZip from "jszip"
 import { loadAiCache, saveAiCache } from "./ai-cache"
 import { ATTACHMENT_AUTHOR } from "@/lib/key-changes-ai"
 import { localExtract } from "./local-extract"
-import { extractWithOllama, OLLAMA_BATCH_CHARS, OLLAMA_BATCH_MAX_TASKS } from "./ollama"
+import { extractWithOllama, isTeamModel, modelLabel, OLLAMA_BATCH_CHARS, OLLAMA_BATCH_MAX_TASKS } from "./ollama"
 import type { AzureWorkItem } from "./types"
 
 /* ------------------------------------------------------------------ */
@@ -418,9 +418,13 @@ export async function buildExportPack(
       }
     }
     const localModel = opts.localModel
-    const engine = localModel ? `Local AI (${localModel})` : "Gemini"
+    const engine = localModel ? `${isTeamModel(localModel) ? "Team AI" : "Local AI"} (${modelLabel(localModel)})` : "Gemini"
+    // The team server is reached through a Vercel function (≤300 s per call),
+    // so its batches are half the size of a PC's.
     const batches = localModel
-      ? buildAiBatches(fresh, OLLAMA_BATCH_CHARS, OLLAMA_BATCH_MAX_TASKS)
+      ? isTeamModel(localModel)
+        ? buildAiBatches(fresh, OLLAMA_BATCH_CHARS / 2, 2)
+        : buildAiBatches(fresh, OLLAMA_BATCH_CHARS, OLLAMA_BATCH_MAX_TASKS)
       : buildAiBatches(fresh)
     // A task can be split over several requests; only cache it once ALL parts succeeded.
     const unitsLeft = new Map<number, number>()

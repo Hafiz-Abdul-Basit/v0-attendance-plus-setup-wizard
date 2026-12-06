@@ -51,7 +51,7 @@ import { useQaSheet } from "@/hooks/use-qa-sheet"
 import { downloadBlob, type PackProgress, type PackResult } from "./export-pack"
 import type { ExportPackController } from "./use-export-pack"
 import type { ExportAiChoice } from "./export-store"
-import { detectOllama, pickDefaultModel, type OllamaStatus } from "./ollama"
+import { detectOllama, modelLabel, pickDefaultModel, type OllamaStatus } from "./ollama"
 
 function overallPct(p: PackProgress | null, status: ExportPackController["status"]): number | null {
   if (status === "done") return 100
@@ -559,13 +559,15 @@ function IdlePrompt({
             muted={localUnavailable}
             onClick={() => (localUnavailable ? setShowSetup((v) => !v) : chooseMode("local"))}
             icon={Cpu}
-            title="Local AI"
+            title={ollama.status?.state === "ready" && ollama.status.where === "team" ? "Team AI" : "Local AI"}
             text={
               ollama.checking
-                ? "Checking Ollama on this PC…"
+                ? "Looking for Ollama…"
                 : localReady
-                  ? `Ollama · ${ollama.model}. No limits, runs on this PC.`
-                  : "Not available on this PC. Click to see how to set it up."
+                  ? ollama.status?.state === "ready" && ollama.status.where === "team"
+                    ? `${modelLabel(ollama.model)}. No daily limits.`
+                    : `Ollama · ${ollama.model}. No limits, runs on this PC.`
+                  : "Not available right now. Click to see how to set it up."
             }
           />
           <ModeCard
@@ -1183,7 +1185,7 @@ function LocalAiPanel({ ollama }: { ollama: ReturnType<typeof useOllama> }) {
   if (ollama.checking) {
     return (
       <div className="mt-2 flex items-center gap-2 rounded-xl bg-gray-50 px-3 py-2.5 text-[12px] text-gray-500 ring-1 ring-gray-200">
-        <Loader2 className="h-3.5 w-3.5 animate-spin" /> Looking for Ollama on this computer…
+        <Loader2 className="h-3.5 w-3.5 animate-spin" /> Looking for Ollama (this PC, then the team server)…
       </div>
     )
   }
@@ -1192,7 +1194,8 @@ function LocalAiPanel({ ollama }: { ollama: ReturnType<typeof useOllama> }) {
     return (
       <div className="mt-2 flex items-center gap-3 rounded-xl bg-emerald-50 px-3 py-2.5 text-[12px] ring-1 ring-emerald-200">
         <span className="inline-flex items-center gap-1.5 font-semibold text-emerald-800">
-          <span className="h-2 w-2 rounded-full bg-emerald-500" /> Ollama connected
+          <span className="h-2 w-2 rounded-full bg-emerald-500" />{" "}
+          {st.where === "team" ? "Team AI connected — nothing to install" : "Ollama on this PC connected"}
         </span>
         <label className="ml-auto flex items-center gap-2 text-gray-600">
           Model
@@ -1203,7 +1206,7 @@ function LocalAiPanel({ ollama }: { ollama: ReturnType<typeof useOllama> }) {
           >
             {st.models.map((m) => (
               <option key={m} value={m}>
-                {m}
+                {modelLabel(m)}
               </option>
             ))}
           </select>
@@ -1215,7 +1218,7 @@ function LocalAiPanel({ ollama }: { ollama: ReturnType<typeof useOllama> }) {
   return (
     <div className="mt-2 space-y-2 rounded-xl bg-amber-50 px-3.5 py-3 text-[12px] text-amber-900 ring-1 ring-amber-200">
       <div className="font-semibold">
-        {st?.state === "no-models" ? "Ollama is running but has no models" : "Can't reach Ollama on this computer"}
+        {st?.state === "no-models" ? "Ollama is running but has no models" : "The team AI server isn't reachable and there's no Ollama on this PC"}
       </div>
       {st?.state === "no-models" ? (
         <p>
