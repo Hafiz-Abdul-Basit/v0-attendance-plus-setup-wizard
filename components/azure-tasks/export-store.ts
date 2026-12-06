@@ -43,6 +43,8 @@ export interface ExportJob {
   rangeLabel: string
   /** true = ask Gemini; false = local pattern matching only (earlier Gemini results are still reused). */
   useGemini?: boolean
+  /** Ollama model for Local AI mode (browser → Ollama on this PC); overrides Gemini. */
+  localModel?: string
   /** Client (Azure DevOps agent) selected for this pack; the export is recorded against it. */
   client?: string
 }
@@ -361,12 +363,12 @@ export async function start(job: ExportJob) {
   lastJob = job
   const ctrl = new AbortController()
   abortCtrl = ctrl
-  skipAiRef.current = job.useGemini === false
+  skipAiRef.current = job.useGemini === false && !job.localModel
   saveActiveRun({ job, startedAt: Date.now() })
   window.addEventListener("beforeunload", warnBeforeUnload)
   set({
     status: "running",
-    usedGemini: job.useGemini !== false,
+    usedGemini: job.useGemini !== false && !job.localModel,
     error: null,
     recordError: null,
     result: null,
@@ -390,6 +392,7 @@ export async function start(job: ExportJob) {
       qa,
       signal: ctrl.signal,
       skipAi: skipAiRef,
+      localModel: job.localModel,
       onProgress: queueProgress,
     })
     downloadBlob(r.blob, r.fileName)
@@ -409,16 +412,24 @@ export async function start(job: ExportJob) {
   }
 }
 
-/** The user answered "use Gemini?" in the prompt. */
-export function startPending(useGemini: boolean) {
+/** How the pack reads keys and SQL: Gemini (server), Local AI (Ollama on this PC) or Quick (patterns only). */
+export type ExportAiChoice = { mode: "gemini" } | { mode: "quick" } | { mode: "local"; model: string }
+
+/** The user picked a mode in the prompt and pressed Export. */
+export function startPending(choice: ExportAiChoice) {
   const p = state.pending
   if (!p) return
   requestNotifyPermission()
   set({ expanded: false })
-  void start({ ...p.job, client: state.client, useGemini })
+  void start({
+    ...p.job,
+    client: state.client,
+    useGemini: choice.mode !== "quick",
+    localModel: choice.mode === "local" ? choice.model : undefined,
+  })
 }
 
-/** Run the last job again with Gemini ("Retry Gemini" / "Run Gemini" / "Try again"). */
+/** Run the last job again with AI ("Retry Gemini" / "Run Gemini" / "Try again"); Local AI stays local. */
 export function retry() {
   if (!lastJob) return
   set({ expanded: false })

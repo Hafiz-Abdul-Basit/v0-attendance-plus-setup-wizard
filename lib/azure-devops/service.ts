@@ -189,6 +189,27 @@ function queryKey(prefix: string, q: AzureWorkItemQuery): string {
   return `${prefix}:${JSON.stringify(ordered)}`
 }
 
+/** Move an ISO instant by whole days; undefined stays undefined. */
+function shiftDays(iso: string | undefined, days: number): string | undefined {
+  if (!iso) return iso
+  const ms = Date.parse(iso)
+  return Number.isNaN(ms) ? iso : new Date(ms + days * 86_400_000).toISOString()
+}
+
+/** Keep items whose ChangedDate is within [from, to] (exact instants, either bound optional). */
+function inChangedRange(items: AzureWorkItem[], from?: string, to?: string): AzureWorkItem[] {
+  const fromMs = from ? Date.parse(from) : Number.NaN
+  const toMs = to ? Date.parse(to) : Number.NaN
+  if (Number.isNaN(fromMs) && Number.isNaN(toMs)) return items
+  return items.filter((it) => {
+    const t = it.changedDate ? Date.parse(it.changedDate) : Number.NaN
+    if (Number.isNaN(t)) return false
+    if (!Number.isNaN(fromMs) && t < fromMs) return false
+    if (!Number.isNaN(toMs) && t > toMs) return false
+    return true
+  })
+}
+
 /** Cutoff used by the `stale` filter. */
 function staleCutoffMs(nowMs: number = Date.now()): number {
   return nowMs - STALE_DAYS * 86_400_000
@@ -311,9 +332,19 @@ export async function getWorkItems(
   const pageSize = Math.max(1, Math.min(MAX_BATCH_SIZE, query.pageSize ?? 50))
   const normalized: AzureWorkItemQuery = { ...query, page, pageSize }
 
+  // WIQL compares ChangedDate by calendar day (UTC / the PAT owner's time
+  // zone), so a local "from midnight" lands on the wrong day and pulls in
+  // an extra day of tasks. Ask Azure for one extra day on each side, then
+  // keep only items whose exact ChangedDate is inside the requested range.
+  const wiqlQuery: AzureWorkItemQuery = {
+    ...normalized,
+    from: shiftDays(normalized.from, -1),
+    to: shiftDays(normalized.to, 1),
+  }
+
   // Cache key is the *WIQL* (not the page) so multiple pages share the
   // same upstream call. Pagination is applied in-memory.
-  const upstreamKey = queryKey("wiql", normalized)
+  const upstreamKey = queryKey("wiql", wiqlQuery)
   const upstream = cacheGet<{
     items: AzureWorkItem[]
     fetchedAt: number
@@ -325,7 +356,7 @@ export async function getWorkItems(
   } else {
     items = await dedupe(upstreamKey, async () => {
       const client = getClient()
-      const wiql = buildWorkItemQuery(config.project, normalized)
+      const wiql = buildWorkItemQuery(config.project, wiqlQuery)
       let wiqlRes
       try {
         wiqlRes = await client.queryWorkItemsByWiql(wiql)
@@ -402,7 +433,7 @@ export async function getWorkItems(
   const search = parseSearchQuery(normalized.q ?? "")
   const idNeedle = search.idTerm !== undefined ? String(search.idTerm) : null
   const textNeedle = search.textTerm ?? null
-  let filtered = items
+  let filtered = inChangedRange(items, normalized.from, normalized.to)
   if (idNeedle !== null || textNeedle !== null) {
     filtered = items.filter((it) => {
       if (idNeedle !== null && String(it.id).includes(idNeedle)) return true

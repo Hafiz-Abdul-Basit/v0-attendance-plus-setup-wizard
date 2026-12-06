@@ -12,14 +12,25 @@
  * export marks such tasks in deployment-checklist.txt and _errors.txt.
  */
 
+import { ATTACHMENT_AUTHOR } from "@/lib/key-changes-ai"
 import type { KeyChange, SqlKind, SqlScript } from "./export-pack"
 
 export interface LocalInput {
   id: number
   title: string
   description?: string
-  comments?: Array<{ text: string }>
+  comments?: Array<{ text: string; author?: string }>
 }
+
+/** web.config / app.config: <add key="X" value="Y" /> (attributes in any order). */
+const XML_ADD_KEY = /<add\b(?=[^>]*\bkey\s*=\s*"([^"]+)")(?=[^>]*\bvalue\s*=\s*"([^"]*)")[^>]*\/?>/gi
+/** <add name="X" connectionString="…" /> */
+const XML_CONN = /<add\b(?=[^>]*\bname\s*=\s*"([^"]+)")(?=[^>]*\bconnectionString\s*=\s*"([^"]*)")[^>]*\/?>/gi
+/** Mongo shell: db.Coll.updateOne({…}, {$set: {Key: value}}) — may span lines. */
+const MONGO_SET =
+  /\bdb\.(?:getCollection\(\s*["']([^"']+)["']\s*\)|([A-Za-z_]\w*))\.(?:update(?:One|Many)?|findOneAndUpdate)\s*\([\s\S]{0,400}?\$set\s*:\s*\{\s*["']?([A-Za-z_][\w.]*)["']?\s*:\s*("[^"]*"|'[^']*'|[^,}\n]+)/g
+/** An attached whole config file lists every setting; only snippets are read for keys. */
+const MAX_ATTACHMENT_XML_KEYS = 15
 
 const normTarget = (t: string): string =>
   /mongo/i.test(t) ? "MongoDB" : /appsettings|app\s*settings/i.test(t) ? "appsettings.json" : /web\.config/i.test(t) ? "web.config" : t.trim()
@@ -96,9 +107,14 @@ export function localExtract(tasks: LocalInput[]): { changes: KeyChange[]; sql: 
   const changes: KeyChange[] = []
   const sql: SqlScript[] = []
   for (const t of tasks) {
-    const pieces: Array<{ text: string; source: "description" | "comment" }> = []
+    const pieces: Array<{ text: string; source: "description" | "comment" | "attachment"; file?: string }> = []
     if (t.description) pieces.push({ text: t.description, source: "description" })
-    for (const c of t.comments ?? []) if (c.text) pieces.push({ text: c.text, source: "comment" })
+    for (const c of t.comments ?? []) {
+      if (!c.text) continue
+      if (c.author?.startsWith(ATTACHMENT_AUTHOR)) {
+        pieces.push({ text: c.text, source: "attachment", file: c.author.slice(ATTACHMENT_AUTHOR.length) })
+      } else pieces.push({ text: c.text, source: "comment" })
+    }
     for (const p of pieces) {
       // "Key:" at the end of a line, value on the next one → join them.
       const text = p.text.replace(/Key\s*:\s*\n\s*/gi, "Key: ")
@@ -118,6 +134,21 @@ export function localExtract(tasks: LocalInput[]): { changes: KeyChange[]; sql: 
             location: b[2].trim(), key: b[3].trim(), value: b[4].trim(), note: line.trim().slice(0, 200), source: p.source,
           })
         }
+      }
+      const push = (target: string, location: string, key: string, value: string, note: string) =>
+        changes.push({
+          taskId: t.id, taskTitle: t.title, action: "other", target, location, key, value,
+          note: note.replace(/\s+/g, " ").trim().slice(0, 200), source: p.source,
+        })
+      const configTarget = p.file && /\.config$/i.test(p.file) ? p.file : "Web.config"
+      const xmlKeys = [...p.text.matchAll(XML_ADD_KEY)]
+      const xmlConns = [...p.text.matchAll(XML_CONN)]
+      if (p.source !== "attachment" || xmlKeys.length + xmlConns.length <= MAX_ATTACHMENT_XML_KEYS) {
+        for (const m of xmlKeys) push(configTarget, "appSettings", m[1], m[2], m[0])
+        for (const m of xmlConns) push(configTarget, "connectionStrings", `ConnectionStrings:${m[1]}`, m[2], m[0])
+      }
+      for (const m of p.text.matchAll(MONGO_SET)) {
+        push("MongoDB", m[1] ?? m[2] ?? "", m[3], m[4].trim().replace(/^["']|["']$/g, ""), m[0])
       }
       for (const blk of sqlBlocks(p.text)) {
         sql.push({ taskId: t.id, taskTitle: t.title, kind: blk.kind, name: blk.name, sql: blk.sql, source: p.source })

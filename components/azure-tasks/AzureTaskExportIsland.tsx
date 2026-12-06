@@ -23,6 +23,7 @@ import {
   Check,
   ChevronDown,
   Copy,
+  Cpu,
   Download,
   ExternalLink,
   FileCode2,
@@ -49,6 +50,8 @@ import type { AzureClientOption } from "@/hooks/use-azure-clients"
 import { useQaSheet } from "@/hooks/use-qa-sheet"
 import { downloadBlob, type PackProgress, type PackResult } from "./export-pack"
 import type { ExportPackController } from "./use-export-pack"
+import type { ExportAiChoice } from "./export-store"
+import { detectOllama, pickDefaultModel, type OllamaStatus } from "./ollama"
 
 function overallPct(p: PackProgress | null, status: ExportPackController["status"]): number | null {
   if (status === "done") return 100
@@ -107,7 +110,7 @@ interface Props {
   /** Hide the island (also resets a finished / failed run). */
   onDismiss: () => void
   /** The user answered the "use Gemini?" question — start now. */
-  onStart: (useGemini: boolean) => void
+  onStart: (choice: ExportAiChoice) => void
   hasDateRange: boolean
   totalCount: number
   rangeLabel: string
@@ -459,10 +462,27 @@ function IdlePrompt({
   clients: AzureClientOption[]
   clientsLoading: boolean
   onClientChange: (client: string | undefined) => void
-  onStart: (useGemini: boolean) => void
+  onStart: (choice: ExportAiChoice) => void
   onCancel: () => void
 }) {
-  const [useGemini, setUseGemini] = React.useState(true)
+  const [mode, setMode] = React.useState<"gemini" | "local" | "quick">(() => {
+    try {
+      const v = window.localStorage.getItem(MODE_KEY)
+      return v === "local" || v === "quick" ? v : "gemini"
+    } catch {
+      return "gemini"
+    }
+  })
+  const chooseMode = (m: "gemini" | "local" | "quick") => {
+    setMode(m)
+    try {
+      window.localStorage.setItem(MODE_KEY, m)
+    } catch {
+      /* ignore */
+    }
+  }
+  const ollama = useOllama()
+  const localReady = ollama.status?.state === "ready" && Boolean(ollama.model)
   const range = hasDateRange ? rangeLabel.replace("_to_", " → ") : "All dates"
   const qa = useQaSheet(true)
   const qaReady = Boolean(qa.sheet) && !qa.setupRequired
@@ -520,22 +540,36 @@ function IdlePrompt({
       {/* Options */}
       <div>
         <SectionLabel>Mode</SectionLabel>
-        <div className="grid grid-cols-2 gap-2">
+        <div className="grid grid-cols-3 gap-2">
           <ModeCard
-            active={useGemini}
-            onClick={() => setUseGemini(true)}
+            active={mode === "gemini"}
+            onClick={() => chooseMode("gemini")}
             icon={Sparkles}
             title="Smart"
-            text="Gemini reads any wording. Slower, uses quota."
+            text="Gemini. Reads any wording; free key has daily limits."
           />
           <ModeCard
-            active={!useGemini}
-            onClick={() => setUseGemini(false)}
+            active={mode === "local"}
+            onClick={() => chooseMode("local")}
+            icon={Cpu}
+            title="Local AI"
+            text={
+              ollama.checking
+                ? "Checking Ollama on this PC…"
+                : localReady
+                  ? `Ollama · ${ollama.model}. No limits, runs on this PC.`
+                  : "Ollama on this PC — needs a one-time setup."
+            }
+          />
+          <ModeCard
+            active={mode === "quick"}
+            onClick={() => chooseMode("quick")}
             icon={Zap}
             title="Quick"
-            text="Standard patterns only. Instant; earlier Gemini results reused."
+            text="Standard patterns only. Instant."
           />
         </div>
+        {mode === "local" ? <LocalAiPanel ollama={ollama} /> : null}
         <label className="mt-2 flex cursor-pointer items-center justify-between gap-3 rounded-xl bg-gray-50 px-3 py-2.5 ring-1 ring-gray-200 hover:bg-gray-100">
           <span className="flex items-center gap-2">
             <Paperclip className="h-4 w-4 text-gray-500" />
@@ -550,8 +584,10 @@ function IdlePrompt({
       <div className="space-y-2">
         <button
           type="button"
-          onClick={() => onStart(useGemini)}
-          disabled={totalCount === 0 || !qaReady}
+          onClick={() =>
+            onStart(mode === "local" ? { mode: "local", model: ollama.model } : { mode })
+          }
+          disabled={totalCount === 0 || !qaReady || (mode === "local" && !localReady)}
           className="group flex h-12 w-full items-center justify-center gap-2 rounded-2xl bg-gradient-to-r from-blue-500 via-indigo-500 to-violet-500 text-[15px] font-semibold text-white shadow-lg shadow-indigo-900/40 transition-all hover:brightness-110 active:scale-[0.99] disabled:opacity-50 disabled:hover:brightness-100"
         >
           <PackageOpen className="h-5 w-5 transition-transform group-hover:-translate-y-0.5" />
@@ -1081,6 +1117,134 @@ function QaResult({ qa }: { qa: NonNullable<PackResult["qa"]> }) {
         Source: {qa.fileName} · updated {fmtDate(qa.uploadedAt)}
         {qa.byEmail ? ` by ${qa.byEmail}` : ""}. Also listed in deployment-checklist.txt.
       </p>
+    </div>
+  )
+}
+
+
+const MODE_KEY = "azure-pack-ai-mode"
+const OLLAMA_MODEL_KEY = "azure-pack-ollama-model"
+
+/** Ollama on this computer: status, installed models and the chosen one (remembered). */
+function useOllama() {
+  const [status, setStatus] = React.useState<OllamaStatus | null>(null)
+  const [checking, setChecking] = React.useState(true)
+  const [model, setModelState] = React.useState("")
+
+  const check = React.useCallback(async () => {
+    setChecking(true)
+    const st = await detectOllama()
+    setStatus(st)
+    if (st.state === "ready") {
+      let saved = ""
+      try {
+        saved = window.localStorage.getItem(OLLAMA_MODEL_KEY) ?? ""
+      } catch {
+        /* ignore */
+      }
+      setModelState(st.models.includes(saved) ? saved : pickDefaultModel(st.models))
+    }
+    setChecking(false)
+  }, [])
+
+  React.useEffect(() => {
+    void check()
+  }, [check])
+
+  const setModel = (m: string) => {
+    setModelState(m)
+    try {
+      window.localStorage.setItem(OLLAMA_MODEL_KEY, m)
+    } catch {
+      /* ignore */
+    }
+  }
+  return { status, checking, model, setModel, check }
+}
+
+/** Under the Local AI card: model picker when ready, one-time setup steps when not. */
+function LocalAiPanel({ ollama }: { ollama: ReturnType<typeof useOllama> }) {
+  const [copied, setCopied] = React.useState(false)
+  const origin = typeof window !== "undefined" ? window.location.origin : ""
+  const command = `setx OLLAMA_ORIGINS "${origin}"`
+  const st = ollama.status
+
+  if (ollama.checking) {
+    return (
+      <div className="mt-2 flex items-center gap-2 rounded-xl bg-gray-50 px-3 py-2.5 text-[12px] text-gray-500 ring-1 ring-gray-200">
+        <Loader2 className="h-3.5 w-3.5 animate-spin" /> Looking for Ollama on this computer…
+      </div>
+    )
+  }
+
+  if (st?.state === "ready") {
+    return (
+      <div className="mt-2 flex items-center gap-3 rounded-xl bg-emerald-50 px-3 py-2.5 text-[12px] ring-1 ring-emerald-200">
+        <span className="inline-flex items-center gap-1.5 font-semibold text-emerald-800">
+          <span className="h-2 w-2 rounded-full bg-emerald-500" /> Ollama connected
+        </span>
+        <label className="ml-auto flex items-center gap-2 text-gray-600">
+          Model
+          <select
+            value={ollama.model}
+            onChange={(e) => ollama.setModel(e.target.value)}
+            className="rounded-lg bg-white px-2 py-1 text-[12px] text-gray-900 ring-1 ring-gray-300 focus:outline-none focus:ring-2 focus:ring-blue-400"
+          >
+            {st.models.map((m) => (
+              <option key={m} value={m}>
+                {m}
+              </option>
+            ))}
+          </select>
+        </label>
+      </div>
+    )
+  }
+
+  return (
+    <div className="mt-2 space-y-2 rounded-xl bg-amber-50 px-3.5 py-3 text-[12px] text-amber-900 ring-1 ring-amber-200">
+      <div className="font-semibold">
+        {st?.state === "no-models" ? "Ollama is running but has no models" : "Can't reach Ollama on this computer"}
+      </div>
+      {st?.state === "no-models" ? (
+        <p>
+          Open PowerShell and run <code className="rounded bg-white px-1 py-0.5 ring-1 ring-amber-200">ollama pull qwen2.5:7b</code>, then press Check again.
+        </p>
+      ) : (
+        <ol className="list-decimal space-y-1.5 pl-4">
+          <li>Make sure Ollama is running (its icon is in the taskbar tray).</li>
+          <li>
+            One time only — let this site use it. In PowerShell run:
+            <div className="mt-1 flex items-center gap-2">
+              <code className="min-w-0 flex-1 truncate rounded-lg bg-white px-2 py-1.5 font-mono text-[11px] text-gray-800 ring-1 ring-amber-200" title={command}>
+                {command}
+              </code>
+              <button
+                type="button"
+                onClick={() => {
+                  void navigator.clipboard?.writeText(command).then(() => {
+                    setCopied(true)
+                    setTimeout(() => setCopied(false), 1500)
+                  })
+                }}
+                className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-white px-2 py-1.5 font-medium text-gray-700 ring-1 ring-amber-200 hover:bg-amber-100"
+              >
+                {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                {copied ? "Copied" : "Copy"}
+              </button>
+            </div>
+          </li>
+          <li>Quit Ollama from the tray icon and open it again.</li>
+          <li>Press Check again. If Chrome asks to access devices on your local network, choose Allow.</li>
+        </ol>
+      )}
+      <button
+        type="button"
+        onClick={() => void ollama.check()}
+        className="inline-flex items-center gap-1.5 rounded-lg bg-gray-900 px-3 py-1.5 font-semibold text-white hover:bg-gray-800"
+      >
+        <RotateCcw className="h-3.5 w-3.5" /> Check again
+      </button>
     </div>
   )
 }

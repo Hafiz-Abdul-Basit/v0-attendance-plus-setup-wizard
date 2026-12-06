@@ -24,7 +24,9 @@
 import JSZip from "jszip"
 
 import { loadAiCache, saveAiCache } from "./ai-cache"
+import { ATTACHMENT_AUTHOR } from "@/lib/key-changes-ai"
 import { localExtract } from "./local-extract"
+import { extractWithOllama, OLLAMA_BATCH_CHARS, OLLAMA_BATCH_MAX_TASKS } from "./ollama"
 import type { AzureWorkItem } from "./types"
 
 /* ------------------------------------------------------------------ */
@@ -45,6 +47,9 @@ const ATTACHMENT_URL = (taskId: number, attId: string | number) =>
 const KEY_CHANGES_URL = "/api/azure-tasks/key-changes"
 
 const CONCURRENCY = 4
+/** Attached text files read for keys / SQL (besides *.sql). */
+const TEXT_ATTACHMENT = /\.(txt|json|config|xml|ya?ml|ini|ps1|md|env|properties|conf|cs|js|ts)$/i
+const MAX_TEXT_ATTACHMENT_BYTES = 300_000
 /** Attachment types that are already compressed — stored in the zip without re-compressing. */
 const ALREADY_COMPRESSED = /\.(zip|7z|rar|gz|tgz|bz2|xz|png|jpe?g|gif|webp|heic|mp4|mov|avi|mkv|mp3|m4a|pdf|docx|xlsx|pptx|odt|ods|jar|nupkg|apk)$/i
 /** Max characters of task text sent to Gemini per request (≈5k tokens in, so SQL copied back verbatim fits the output limit). */
@@ -67,7 +72,7 @@ export interface KeyChange {
   value: string
   /** One-line original instruction, trimmed. */
   note: string
-  source: "description" | "comment"
+  source: "description" | "comment" | "attachment"
 }
 
 export type SqlKind =
@@ -129,6 +134,11 @@ export interface PackOptions {
   signal: AbortSignal
   /** Set `.current = true` (the "Skip Gemini" button) to stop calling Gemini and read the rest locally. */
   skipAi?: { current: boolean }
+  /**
+   * Ollama model to use instead of Gemini (Local AI mode). The browser
+   * calls Ollama on this computer directly — no quota, no server round trip.
+   */
+  localModel?: string
   onProgress: (p: PackProgress) => void
 }
 
@@ -293,48 +303,94 @@ export async function buildExportPack(
   /** Contents of attached *.sql files — merged into sql-scripts.sql so ALL SQL is in one place. */
   const attachmentSql: SqlScript[] = []
   const titleById = new Map(texts.map((t) => [t.id, t.title]))
-  if (opts.includeAttachments && attachmentJobs.length > 0) {
+  const textById = new Map(texts.map((t) => [t.id, t]))
+
+  /**
+   * Read what an attachment says: *.sql goes straight into sql-scripts.sql;
+   * small text / config files (appsettings.json, web.config, notes.txt…)
+   * are added to the task as an "Attachment: <name>" entry, so the AI and
+   * the pattern reader see keys and SQL that live in attached files too.
+   */
+  const readAttachment = (job: (typeof attachmentJobs)[number], buf: ArrayBuffer) => {
+    if (/\.sql$/i.test(job.name)) {
+      if (buf.byteLength > 3_000_000) {
+        errors.push(`#${job.taskId} "${job.name}" is larger than 3 MB — kept in attachments/ but not merged into sql-scripts.sql.`)
+        return
+      }
+      const text = decodeText(buf).trim()
+      if (text) {
+        attachmentSql.push({
+          taskId: job.taskId,
+          taskTitle: titleById.get(job.taskId) ?? "",
+          kind: "script",
+          name: job.name,
+          sql: text,
+          source: "attachment",
+        })
+      }
+      return
+    }
+    if (!TEXT_ATTACHMENT.test(job.name)) return
+    // A .txt that is really a SQL script ("Alter Commands.txt",
+    // "spTDPS_….txt"): keep it whole and verbatim, exactly like a .sql file.
+    // Chopping it up (or asking a model to) loses DECLARE / IF / EXEC parts.
+    if (/\.txt$/i.test(job.name) && buf.byteLength <= 3_000_000) {
+      const txt = decodeText(buf).trim()
+      if (looksLikeSqlScript(txt)) {
+        attachmentSql.push({
+          taskId: job.taskId,
+          taskTitle: titleById.get(job.taskId) ?? "",
+          kind: "script",
+          name: job.name,
+          sql: txt,
+          source: "attachment",
+        })
+        return
+      }
+    }
+    if (buf.byteLength > MAX_TEXT_ATTACHMENT_BYTES) {
+      errors.push(`#${job.taskId} "${job.name}" is larger than ${MAX_TEXT_ATTACHMENT_BYTES / 1000} KB — not read for keys / SQL.`)
+      return
+    }
+    const text = decodeText(buf).trim()
+    const task = textById.get(job.taskId)
+    if (text && task) task.comments.push({ author: `${ATTACHMENT_AUTHOR}${job.name}`, date: "", text })
+  }
+
+  // Without "download all attachments", still fetch the readable ones (SQL,
+  // config, text) so nothing in them is missed — they just don't go in the zip.
+  const jobsToFetch = opts.includeAttachments
+    ? attachmentJobs
+    : attachmentJobs.filter((j) => /\.sql$/i.test(j.name) || TEXT_ATTACHMENT.test(j.name))
+  if (jobsToFetch.length > 0) {
     const used = new Map<string, number>()
     let done = 0
-    onProgress({ phase: "attachments", done: 0, total: attachmentJobs.length, message: "Downloading attachments…" })
+    const label = opts.includeAttachments ? "Downloading attachments…" : "Reading attached SQL / config files…"
+    onProgress({ phase: "attachments", done: 0, total: jobsToFetch.length, message: label })
     await pool(
-      attachmentJobs,
+      jobsToFetch,
       async (job) => {
         try {
           const res = await fetch(ATTACHMENT_URL(job.taskId, job.id), { signal, credentials: "same-origin" })
           if (!res.ok) throw new Error(`${res.status} ${res.statusText}`)
           const buf = await res.arrayBuffer()
-          let path = `${job.folder}/${safeName(job.name, 120)}`
-          const n = used.get(path) ?? 0
-          used.set(path, n + 1)
-          if (n > 0) path = path.replace(/(\.[^./]+)?$/, ` (${n + 1})$1`)
-          // Already-compressed formats gain nothing from DEFLATE but cost a
-          // lot of main-thread time while zipping — store them as-is.
-          zip.file(path, buf, ALREADY_COMPRESSED.test(job.name) ? { compression: "STORE" } : undefined)
-          attachmentsDownloaded += 1
-          if (/\.sql$/i.test(job.name)) {
-            if (buf.byteLength > 3_000_000) {
-              errors.push(`#${job.taskId} "${job.name}" is larger than 3 MB — kept in attachments/ but not merged into sql-scripts.sql.`)
-            } else {
-              const text = decodeText(buf).trim()
-              if (text) {
-                attachmentSql.push({
-                  taskId: job.taskId,
-                  taskTitle: titleById.get(job.taskId) ?? "",
-                  kind: "script",
-                  name: job.name,
-                  sql: text,
-                  source: "attachment",
-                })
-              }
-            }
+          if (opts.includeAttachments) {
+            let path = `${job.folder}/${safeName(job.name, 120)}`
+            const n = used.get(path) ?? 0
+            used.set(path, n + 1)
+            if (n > 0) path = path.replace(/(\.[^./]+)?$/, ` (${n + 1})$1`)
+            // Already-compressed formats gain nothing from DEFLATE but cost a
+            // lot of main-thread time while zipping — store them as-is.
+            zip.file(path, buf, ALREADY_COMPRESSED.test(job.name) ? { compression: "STORE" } : undefined)
+            attachmentsDownloaded += 1
           }
+          readAttachment(job, buf)
         } catch (e) {
           if ((e as Error).name === "AbortError") throw e
           errors.push(`#${job.taskId} attachment "${job.name}": ${(e as Error).message}`)
         }
         done += 1
-        onProgress({ phase: "attachments", done, total: attachmentJobs.length, message: "Downloading attachments…" })
+        onProgress({ phase: "attachments", done, total: jobsToFetch.length, message: label })
       },
       signal,
     )
@@ -361,15 +417,19 @@ export async function buildExportPack(
         fresh.push(t)
       }
     }
-    const batches = buildAiBatches(fresh)
+    const localModel = opts.localModel
+    const engine = localModel ? `Local AI (${localModel})` : "Gemini"
+    const batches = localModel
+      ? buildAiBatches(fresh, OLLAMA_BATCH_CHARS, OLLAMA_BATCH_MAX_TASKS)
+      : buildAiBatches(fresh)
     // A task can be split over several requests; only cache it once ALL parts succeeded.
     const unitsLeft = new Map<number, number>()
     for (const b of batches) for (const u of b) unitsLeft.set(u.id, (unitsLeft.get(u.id) ?? 0) + 1)
     const failedIds = new Set<number>()
     const revById = new Map(texts.map((t) => [t.id, t.rev]))
     const aiMsg = reusedFromCache
-      ? `Gemini is reading new/changed tasks (${reusedFromCache} reused from the last run)…`
-      : "Gemini is reading descriptions & comments…"
+      ? `${engine} is reading new/changed tasks (${reusedFromCache} reused from the last run)…`
+      : `${engine} is reading descriptions & comments…`
     let usedModel = ""
     let gapSec = 4
     const useLocal = (batch: AiTask[]) => {
@@ -391,6 +451,18 @@ export async function buildExportPack(
         break
       }
       try {
+        if (localModel) {
+          // Local AI: one request per batch, no quota or pacing to respect.
+          const r = await extractWithOllama(batches[i], localModel, signal)
+          // Small local models miss things (often SQL, or the key's target);
+          // the pattern reader is exact on standard wording, so merge both.
+          const pat = localExtract(
+            batches[i].map((u) => ({ id: u.id, title: u.title, description: u.description, comments: u.comments })),
+          )
+          const merged = mergeLocalResults(r.changes as KeyChange[], r.sql as SqlScript[], pat.changes, pat.sql)
+          keyChanges.push(...merged.changes)
+          sqlScripts.push(...merged.sql)
+        } else {
         // Gemini can answer 503 ("high demand") for a while. The server
         // already retries; on top of that we retry the batch here with a
         // longer pause before giving up on it.
@@ -438,6 +510,7 @@ export async function buildExportPack(
           }
         }
         if (!ok) throw new Error(lastErr)
+        }
         // Batch succeeded: finish bookkeeping for the tasks it contained.
         for (const u of batches[i]) {
           const left = (unitsLeft.get(u.id) ?? 1) - 1
@@ -456,7 +529,7 @@ export async function buildExportPack(
       } catch (e) {
         if ((e as Error).name === "AbortError") throw e
         for (const u of batches[i]) failedIds.add(u.id)
-        errors.push(`Gemini batch ${i + 1}/${batches.length}: ${(e as Error).message}`)
+        errors.push(`${engine} batch ${i + 1}/${batches.length}: ${(e as Error).message}`)
         useLocal(batches[i])
       }
       onProgress({ phase: "ai", done: i + 1, total: batches.length, message: aiMsg })
@@ -471,7 +544,7 @@ export async function buildExportPack(
       }
       // Small pause between requests: free-tier keys allow only a few requests per minute.
       // Stay under the free-tier requests-per-minute limit (Flash 5/min, Flash-Lite 15/min).
-      if (i < batches.length - 1) {
+      if (!localModel && i < batches.length - 1) {
         for (let left = Math.max(3, gapSec); left > 0; left--) {
           if (opts.skipAi?.current || signal.aborted) break
           onProgress({ phase: "ai", done: i + 1, total: batches.length, message: `Next Gemini request in ${left}s (free-tier limit)…` })
@@ -552,6 +625,40 @@ export async function buildExportPack(
   }
 }
 
+/**
+ * Local AI + pattern reader: keep every model result, fill a model key's
+ * missing target / location / project from the pattern reader's match for
+ * the same task + key, and add whatever the pattern reader found that the
+ * model missed (keys by task + key name, SQL by whitespace-normalised text).
+ */
+function mergeLocalResults(
+  aiChanges: KeyChange[],
+  aiSql: SqlScript[],
+  patChanges: KeyChange[],
+  patSql: SqlScript[],
+): { changes: KeyChange[]; sql: SqlScript[] } {
+  const keyOf = (c: KeyChange) => `${c.taskId}|${c.key.trim().toLowerCase()}`
+  const patByKey = new Map(patChanges.map((c) => [keyOf(c), c]))
+  // Small models sometimes turn table / column changes into "keys" with
+  // target "SQL"; those belong in the SQL output, which the pattern reader
+  // and attached scripts already cover.
+  const realKeys = aiChanges.filter((c) => !/^sql$/i.test(c.target.trim()))
+  const changes = realKeys.map((c) => {
+    const p = patByKey.get(keyOf(c))
+    return p
+      ? { ...c, target: c.target || p.target, location: c.location || p.location, project: c.project || p.project }
+      : c
+  })
+  const seenKeys = new Set(changes.map(keyOf))
+  for (const p of patChanges) if (!seenKeys.has(keyOf(p))) changes.push(p)
+
+  const norm = (q: SqlScript) => `${q.taskId}|${q.sql.replace(/\s+/g, " ").trim().toLowerCase()}`
+  const sql = [...aiSql]
+  const seenSql = new Set(sql.map(norm))
+  for (const q of patSql) if (!seenSql.has(norm(q))) sql.push(q)
+  return { changes, sql }
+}
+
 export function downloadBlob(blob: Blob, fileName: string) {
   const url = URL.createObjectURL(blob)
   const a = document.createElement("a")
@@ -577,6 +684,22 @@ function decodeText(buf: ArrayBuffer): string {
   } catch {
     return new TextDecoder("windows-1252").decode(b)
   }
+}
+
+/**
+ * True when a text file is a SQL script: its first real line (skipping
+ * blank lines and -- / slash-star comments) starts with a SQL statement, and
+ * most of its non-blank lines read like SQL.
+ */
+function looksLikeSqlScript(text: string): boolean {
+  const lines = text.split(/\r?\n/).map((l) => l.trim())
+  const real = lines.filter((l) => l && !l.startsWith("--") && !l.startsWith("/*") && !l.startsWith("*"))
+  if (real.length === 0) return false
+  const START = /^(CREATE|ALTER|INSERT|UPDATE|DELETE|DECLARE|SELECT|EXEC(UTE)?|USE|IF|BEGIN|SET|WITH|DROP|TRUNCATE|MERGE|GO)\b/i
+  if (!START.test(real[0])) return false
+  const SQLISH = /^(CREATE|ALTER|INSERT|UPDATE|DELETE|DECLARE|SELECT|EXEC|USE|IF|ELSE|BEGIN|END|SET|WITH|DROP|TRUNCATE|MERGE|GO|FROM|WHERE|JOIN|INNER|LEFT|RIGHT|ON|AND|OR|GROUP|ORDER|HAVING|UNION|VALUES|RETURN|AS|CASE|WHEN|THEN|PRINT|ADD|DEFAULT|PRIMARY|CONSTRAINT|INTO|OUTER|CROSS)\b|^[()[@,;]|^\w+\s*[=,]|^\w+\s+(INT|BIGINT|NVARCHAR|VARCHAR|BIT|DATETIME|DATE|FLOAT|DECIMAL|UNIQUEIDENTIFIER)\b/i
+  const sqlish = real.filter((l) => SQLISH.test(l)).length
+  return sqlish / real.length >= 0.6
 }
 
 function dedupeSql(list: SqlScript[]): SqlScript[] {
@@ -630,7 +753,11 @@ interface AiTask {
  * Nothing is cut: a task that is too big is split into several chunks
  * (description first, then its comments) that all carry the same task id.
  */
-function buildAiBatches(texts: PackTaskText[]): AiTask[][] {
+function buildAiBatches(
+  texts: PackTaskText[],
+  maxChars: number = AI_BATCH_CHARS,
+  maxTasks: number = AI_BATCH_MAX_TASKS,
+): AiTask[][] {
   const size = (t: AiTask) =>
     (t.description?.length ?? 0) + (t.comments ?? []).reduce((n, c) => n + c.text.length + 60, 0) + t.title.length + 40
   const units: AiTask[] = []
@@ -638,13 +765,13 @@ function buildAiBatches(texts: PackTaskText[]): AiTask[][] {
     const hasText = t.description || t.comments.some((c) => c.text)
     if (!hasText) continue
     const whole: AiTask = { id: t.id, title: t.title, description: t.description, comments: t.comments }
-    if (size(whole) <= AI_BATCH_CHARS) {
+    if (size(whole) <= maxChars) {
       units.push(whole)
       continue
     }
     let cur: AiTask = { id: t.id, title: t.title, description: t.description, comments: [] }
     for (const c of t.comments) {
-      if (size(cur) + c.text.length > AI_BATCH_CHARS && (cur.comments!.length > 0 || cur.description)) {
+      if (size(cur) + c.text.length > maxChars && (cur.comments!.length > 0 || cur.description)) {
         units.push(cur)
         cur = { id: t.id, title: t.title, comments: [] }
       }
@@ -657,7 +784,7 @@ function buildAiBatches(texts: PackTaskText[]): AiTask[][] {
   let chars = 0
   for (const u of units) {
     const n = size(u)
-    if (batch.length > 0 && (chars + n > AI_BATCH_CHARS || batch.length >= AI_BATCH_MAX_TASKS)) {
+    if (batch.length > 0 && (chars + n > maxChars || batch.length >= maxTasks)) {
       batches.push(batch)
       batch = []
       chars = 0

@@ -22,10 +22,16 @@ export interface QaSheet {
 }
 
 const KEY = "/api/azure-tasks/qa-sheet"
+/**
+ * Reads go through ?fresh=1 so a linked Google Sheet is re-read whenever
+ * the dialog / table loads — otherwise the card showed the count from the
+ * last export (e.g. 166 IDs) while the sheet already had more.
+ */
+const READ_KEY = `${KEY}?fresh=1`
 
 export function useQaSheet(enabled: boolean) {
   const swr = useSWR<{ sheet: QaSheet | null; setupRequired?: boolean }>(
-    enabled ? KEY : null,
+    enabled ? READ_KEY : null,
     async (url: string) => {
       const res = await fetch(url, { credentials: "include" })
       if (!res.ok) {

@@ -31,6 +31,26 @@ export const startOfDayIso = (d: Date): string => {
   return out.toISOString();
 };
 
+/** Last instant (23:59:59.999) of the given day, in the browser's time zone. */
+export const endOfDayIso = (d: Date): string => {
+  const out = new Date(d);
+  out.setHours(23, 59, 59, 999);
+  return out.toISOString();
+};
+
+/**
+ * "YYYY-MM-DD" of an ISO instant in the browser's time zone. Use this, not
+ * `toISOString().slice(0, 10)`: that is the UTC day, which in Pakistan
+ * (UTC+5) shows local midnight as the previous date.
+ */
+export const localDateKey = (iso: string | undefined): string => {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+};
+
 export const QUICK_RANGES: QuickRange[] = [
   {
     id: "7d",

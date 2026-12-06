@@ -14,7 +14,7 @@
 
 import type { KeyChange, SqlScript } from "./export-pack"
 
-const STORAGE_KEY = "azure-pack-ai-cache"
+const STORAGE_KEY = "azure-pack-ai-cache-v2" // v2: attachments + config formats are read now
 export const AI_PROMPT_VERSION = 2
 const MAX_ENTRIES = 500
 const MAX_CHARS = 3_500_000 // stay well under the ~5 MB localStorage quota

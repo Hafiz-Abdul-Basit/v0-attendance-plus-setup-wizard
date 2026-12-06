@@ -42,6 +42,7 @@ import Link from "next/link"
 import { Button } from "@/components/ui/button"
 import { mutate as mutateSWR } from "swr"
 import { TEAM_EXPORTS_KEY, useAzureClients } from "@/hooks/use-azure-clients"
+import { useQaSheet } from "@/hooks/use-qa-sheet"
 import { useAzureTask, useAzureTasksPage } from "@/hooks/use-azure-tasks"
 import { useQueryState } from "@/hooks/use-query-state"
 import { STALE_DAYS } from "@/lib/azure-devops/client-safe"
@@ -59,7 +60,7 @@ import {
   deriveFilterOptions,
   type AzureTaskExtraFilters,
 } from "./AzureTaskFilters"
-import { AzureTaskQuickRanges, startOfDayIso } from "./AzureTaskQuickRanges"
+import { AzureTaskQuickRanges, localDateKey, startOfDayIso } from "./AzureTaskQuickRanges"
 import { AzureTaskSearchBar } from "./AzureTaskSearchBar"
 import { getLastExport } from "./pack-state"
 import { useExportStoreSelector } from "./use-export-pack"
@@ -413,6 +414,12 @@ function AzureTasksPanelInner() {
   // Client the pack is for (an Azure DevOps agent). The choice lives in the
   // export store so the island's picker and the header picker stay in sync.
   const azureClients = useAzureClients(status === "authenticated")
+  // QA sheet IDs, for the "QA ✓" badge on each row (same list exports use).
+  const qaSheet = useQaSheet(status === "authenticated")
+  const qaIds = React.useMemo(
+    () => (qaSheet.sheet ? new Set(qaSheet.sheet.taskIds) : undefined),
+    [qaSheet.sheet],
+  )
   const selectedClientInfo = azureClients.clients.find((c) => c.name === selectedClient)
   const clientsWarning =
     azureClients.error ??
@@ -438,7 +445,7 @@ function AzureTasksPanelInner() {
   }, [clientPickSeq, selectedClient, setQuery])
   const hasDateRange = Boolean(query.from || query.to)
   const rangeLabel = hasDateRange
-    ? `${(query.from ?? "").slice(0, 10) || "start"}_to_${(query.to ?? "").slice(0, 10) || "today"}`
+    ? `${localDateKey(query.from) || "start"}_to_${localDateKey(query.to) || "today"}`
     : "all-dates"
   const exportTotal = clientFilterActive ? visibleTasks.length : swr.total
 
@@ -720,6 +727,7 @@ function AzureTasksPanelInner() {
             >
               <AzureTaskTable
                 bare
+                qaIds={qaIds}
                 tasks={visibleTasks}
                 isLoading={swr.isLoading}
                 isError={swr.isError}

@@ -86,6 +86,8 @@ interface AzureTaskTableProps {
   caughtUp?: React.ReactNode
   /** Drop the outer card chrome (border, radius, shadow) when the table sits inside another card. */
   bare?: boolean
+  /** Task IDs in the QA sheet; those rows get a "QA" badge. Undefined = don't show badges. */
+  qaIds?: ReadonlySet<number>
 }
 
 const columnHeaderClass =
@@ -232,6 +234,7 @@ export function AzureTaskTable({
   scrollSentinel,
   caughtUp,
   bare,
+  qaIds,
 }: AzureTaskTableProps) {
   const sorted = React.useMemo(
     () => sortItems(tasks, sort.key, sort.dir),
@@ -378,7 +381,26 @@ export function AzureTaskTable({
                         />
                       </td>
                       <td className={cn(cellClass, "font-mono text-gray-600")}>
-                        {task.id}
+                        <div className="flex flex-col items-start gap-1">
+                          {task.id}
+                          {qaIds ? (
+                            qaIds.has(task.id) ? (
+                              <span
+                                className="inline-flex items-center rounded-full bg-emerald-50 px-1.5 py-0.5 font-sans text-[10px] font-semibold text-emerald-700 ring-1 ring-emerald-200"
+                                title="In the QA sheet — will be exported"
+                              >
+                                QA ✓
+                              </span>
+                            ) : (
+                              <span
+                                className="inline-flex items-center rounded-full bg-gray-50 px-1.5 py-0.5 font-sans text-[10px] text-gray-400 ring-1 ring-gray-200"
+                                title="Not in the QA sheet yet — left out of exports"
+                              >
+                                not QA
+                              </span>
+                            )
+                          ) : null}
+                        </div>
                       </td>
                       <td className={cellClass}>
                         <div className="font-medium text-gray-900 line-clamp-2">

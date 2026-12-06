@@ -30,6 +30,7 @@ import {
   FilterPopoverSelect,
   type FilterPopoverSelectOption,
 } from "./FilterPopoverSelect";
+import { endOfDayIso, localDateKey, startOfDayIso } from "./AzureTaskQuickRanges";
 
 /**
  * Client-side-only filters (they don't go to the Azure API, they run
@@ -66,18 +67,20 @@ interface AzureTaskFiltersProps {
 const dateInputClass =
   "h-10 w-full rounded-xl text-sm border border-gray-200 bg-white pl-9 pr-3 py-2 shadow-sm transition-all hover:border-gray-300 focus:border-blue-500 focus:outline-none focus:ring-4 focus:ring-blue-100/60 disabled:opacity-50";
 
-/** Format an ISO datetime string for an `<input type="date">` value. */
-const isoToDateInput = (iso: string | undefined): string => {
-  if (!iso) return "";
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return "";
-  return d.toISOString().slice(0, 10);
-};
+/** `<input type="date">` value for an ISO instant, as a local calendar day. */
+const isoToDateInput = (iso: string | undefined): string => localDateKey(iso);
 
-/** Format a `<input type="date">` value back to ISO. */
-const dateInputToIso = (v: string): string | undefined => {
+/**
+ * `<input type="date">` value back to an ISO instant in the browser's time
+ * zone: "from" is the start of that day, "to" the end of it, so the whole
+ * chosen day is included (the server filters on exact ChangedDate).
+ */
+const dateInputToIso = (v: string, edge: "start" | "end"): string | undefined => {
   if (!v) return undefined;
-  return new Date(`${v}T00:00:00.000Z`).toISOString();
+  const [y, m, d] = v.split("-").map(Number);
+  if (!y || !m || !d) return undefined;
+  const day = new Date(y, m - 1, d);
+  return edge === "start" ? startOfDayIso(day) : endOfDayIso(day);
 };
 
 export function AzureTaskFilters({
@@ -153,7 +156,7 @@ export function AzureTaskFilters({
             aria-label="Changed from"
             value={isoToDateInput(value.from)}
             onChange={(e) =>
-              onChange({ ...value, from: dateInputToIso(e.target.value) })
+              onChange({ ...value, from: dateInputToIso(e.target.value, "start") })
             }
             className={dateInputClass}
           />
@@ -167,7 +170,7 @@ export function AzureTaskFilters({
             aria-label="Changed to"
             value={isoToDateInput(value.to)}
             onChange={(e) =>
-              onChange({ ...value, to: dateInputToIso(e.target.value) })
+              onChange({ ...value, to: dateInputToIso(e.target.value, "end") })
             }
             className={dateInputClass}
           />
@@ -288,13 +291,13 @@ function ActiveFilterPills({
   }
   if (value.from) {
     pills.push({
-      label: `From · ${new Date(value.from).toISOString().slice(0, 10)}`,
+      label: `From · ${localDateKey(value.from)}`,
       onClear: () => onChange({ ...value, from: undefined }),
     })
   }
   if (value.to) {
     pills.push({
-      label: `To · ${new Date(value.to).toISOString().slice(0, 10)}`,
+      label: `To · ${localDateKey(value.to)}`,
       onClear: () => onChange({ ...value, to: undefined }),
     })
   }

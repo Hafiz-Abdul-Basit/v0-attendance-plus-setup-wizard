@@ -160,14 +160,20 @@ const stripHtml = (s: string): string =>
     // Line breaks first, so multi-line text (and SQL pasted into
     // comments as <div>/<br> lines) keeps its lines.
     .replace(/<br\s*\/?>/gi, "\n")
-    .replace(/<\/(p|div|li|tr|h[1-6]|pre|blockquote)>/gi, "\n")
+    .replace(/<\/(p|div|li|tr|h[1-6]|pre|blockquote|dt|dd|caption|figcaption|summary|details)>/gi, "\n")
+    // Table cells: keep "Key | Value" apart — without this, config keys
+    // pasted as a table ran together ("ShowTardyfalse").
+    .replace(/<\/(td|th)>/gi, " | ")
     // Remove ONLY real HTML tags. The old `<[^>]+>` also deleted
     // everything between a "<" and the next ">" in SQL such as
     // `WHERE a <5 AND b> 3`, silently corrupting queries / procedures.
     .replace(
-      /<\/?(?:p|div|span|br|b|i|u|s|em|strong|a|ul|ol|li|table|thead|tbody|tfoot|tr|td|th|pre|code|h[1-6]|img|blockquote|font|hr|sup|sub|small|center|label|section|article)(?:\s[^<>]*)?\/?>/gi,
+      /<\/?(?:p|div|span|br|b|i|u|s|em|strong|a|ul|ol|li|table|thead|tbody|tfoot|tr|td|th|pre|code|h[1-6]|img|blockquote|font|hr|sup|sub|small|center|label|section|article|colgroup|col|caption|dl|dt|dd|strike|del|ins|mark|kbd|samp|tt|big|nobr|wbr|header|footer|figure|figcaption|main|nav|aside|details|summary)(?:\s[^<>]*)?\/?>/gi,
       "",
     )
+    // A row that ended in a cell separator: drop the trailing " | ".
+    .replace(/ \| *\n/g, "\n")
+    .replace(/&#x([0-9a-f]+);/gi, (_m, h) => String.fromCodePoint(parseInt(h, 16)))
     .replace(/&nbsp;/g, " ")
     .replace(/&lt;/g, "<")
     .replace(/&gt;/g, ">")

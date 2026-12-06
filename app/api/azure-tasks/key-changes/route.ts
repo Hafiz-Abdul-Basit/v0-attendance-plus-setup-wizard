@@ -23,6 +23,7 @@ import { getServerSession } from "next-auth"
 // These two imports are what the page uses; adjust the path if your
 // authOptions live elsewhere.
 import { authOptions, canAccessAzureTasks } from "@/lib/auth"
+import { buildTaskPayload, KEY_CHANGES_SYSTEM, normalizeExtraction } from "@/lib/key-changes-ai"
 
 export const runtime = "nodejs"
 export const maxDuration = 60
@@ -39,35 +40,8 @@ interface InTask {
 // long comments that hold SQL.)
 const MAX_CHARS_PER_TASK = 120_000
 
-const SYSTEM = `You read software work items (description + comments) and extract two things.
-
-PART 1 — configuration-key changes ("keyChanges")
-A work item may say things like:
-  "Add Key in MongoDB (Setup Configuration) Key: ShowTardyInAbsenceCalendar: false"
-  "Mongo key in Setup Parameters and Global Parametrs:InterventionsToBeCompletedBeforeRTO=\"WL1,WL2:'…'; AC:'…'\""
-  "Update key X to true in appsettings"
-Focus on MongoDB and appsettings / config-file keys.
-For every EXPLICIT instruction to add, update or remove a configuration key / setting / flag, return one object.
-- Only report what the text clearly says. Never invent keys or values.
-- "target" = ONLY the kind of place: "MongoDB", "appsettings.json", "App.config", "Web.config", "SQL"… Never put an application name here. Empty string if unknown.
-- "project" = the application / service / project the file belongs to (e.g. "Message Hub", "Esign Client Project", "CourtManagement.API"). Empty string if the task does not say (do NOT guess). Always empty for MongoDB.
-- "location" = the collection / section inside it (e.g. "Setup Configuration", "RabbitMQ"). Do not repeat the target or project here. Empty string if unknown.
-- "value" = the FULL value exactly as written, including quotes and long strings. Never shorten it. Empty string if none given.
-- "note" = the original sentence, max 200 chars.
-- "source" = "description" or "comment".
-- "action" = add | update | remove | other.
-
-PART 2 — SQL ("sqlScripts")
-Work items often contain SQL: table schemas, stored procedures, functions, views, triggers, indexes, ALTER / INSERT / UPDATE / DELETE scripts, and queries.
-- Copy every SQL block EXACTLY as written: every line, every column, every comment, original formatting. NEVER shorten, summarise, reformat, or replace anything with "…".
-- A stored procedure / function / view / trigger must be returned COMPLETE, from CREATE/ALTER to its final END.
-- A table schema must contain ALL columns and constraints.
-- "kind" = table | stored_procedure | function | view | trigger | index | script | query.
-- "name" = the object name if there is one (e.g. "dbo.usp_GetAbsences"), otherwise a short label.
-- "source" = "description" or "comment".
-- Include a SELECT query only if the text presents it as part of the work (e.g. "Query used to get data:"). Skip prose that merely mentions a table name.
-
-If a task has nothing for a part, return nothing for it. Return JSON only.`
+/** Prompt shared with the local (Ollama) engine — see lib/key-changes-ai.ts. */
+const SYSTEM = KEY_CHANGES_SYSTEM
 
 // ---------------------------------------------------------------------------
 // Model selection. Quotas are PER MODEL, so when one model answers 429
@@ -171,18 +145,7 @@ export async function POST(req: Request) {
   }
   if (!Array.isArray(tasks) || tasks.length === 0) return NextResponse.json({ changes: [], sql: [] })
 
-  const payload = tasks
-    .slice(0, 30)
-    .map((t) => {
-      const body = [
-        `DESCRIPTION:\n${t.description ?? ""}`,
-        ...(t.comments ?? []).map((c) => `COMMENT by ${c.author ?? "?"} (${c.date ?? ""}):\n${c.text ?? ""}`),
-      ]
-        .join("\n\n")
-        .slice(0, MAX_CHARS_PER_TASK)
-      return `=== TASK ${t.id}: ${t.title} ===\n${body}`
-    })
-    .join("\n\n")
+  const payload = buildTaskPayload(tasks, MAX_CHARS_PER_TASK)
 
   const primary = process.env.GEMINI_MODEL || undefined
   const fallback = process.env.GEMINI_FALLBACK_MODEL
@@ -366,35 +329,7 @@ export async function POST(req: Request) {
     const data = await res.json()
     const finish = data?.candidates?.[0]?.finishReason
     const text: string = data?.candidates?.[0]?.content?.parts?.map((p: any) => p.text ?? "").join("") ?? "{}"
-    const parsed = JSON.parse(text.replace(/```json|```/g, "").trim()) as {
-      keyChanges?: any[]
-      sqlScripts?: any[]
-    }
-    const titles = new Map(tasks.map((t) => [t.id, t.title]))
-    const changes = (parsed.keyChanges ?? [])
-      .filter((c) => c && c.key && titles.has(c.taskId))
-      .map((c) => ({
-        taskId: c.taskId,
-        taskTitle: titles.get(c.taskId) ?? "",
-        action: c.action ?? "other",
-        target: c.target ?? "",
-        project: c.project ?? "",
-        location: c.location ?? "",
-        key: String(c.key).trim(),
-        value: c.value ?? "",
-        note: c.note ?? "",
-        source: c.source === "comment" ? "comment" : "description",
-      }))
-    const sql = (parsed.sqlScripts ?? [])
-      .filter((c) => c && typeof c.sql === "string" && c.sql.trim() && titles.has(c.taskId))
-      .map((c) => ({
-        taskId: c.taskId,
-        taskTitle: titles.get(c.taskId) ?? "",
-        kind: c.kind ?? "script",
-        name: c.name ?? "",
-        sql: c.sql,
-        source: c.source === "comment" ? "comment" : "description",
-      }))
+    const { changes, sql } = normalizeExtraction(text, tasks)
     return NextResponse.json({
       changes,
       sql,
