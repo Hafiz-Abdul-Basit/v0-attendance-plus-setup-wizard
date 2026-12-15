@@ -119,6 +119,44 @@ function tidy(s: string): string {
 }
 
 /**
+ * A SQL script exactly as the task wrote it, or null if the task has no
+ * such text. Whitespace / line breaks may differ (HTML loses them), and
+ * the model may have trimmed a trailing GO or ";" — everything else must
+ * match character for character. Returns the task's own slice of text.
+ */
+export function findVerbatimSql(sources: VerbatimSource[], sql: string): string | null {
+  const want = sql.replace(/\s+/g, "").replace(/(;|go)+$/i, "").toLowerCase()
+  if (want.length < 6) return null
+  const ordered = [...sources].sort((a, b) => (a.date || "").localeCompare(b.date || ""))
+  let best: string | null = null
+  for (const src of ordered) {
+    const text = plainText(src.text)
+    // Non-whitespace characters and where each one sits in the original.
+    let squeezed = ""
+    const pos: number[] = []
+    for (let i = 0; i < text.length; i++) {
+      if (/\s/.test(text[i])) continue
+      squeezed += text[i].toLowerCase()
+      pos.push(i)
+    }
+    const at = squeezed.indexOf(want)
+    if (at < 0) continue
+    let end = pos[at + want.length - 1] + 1
+    // Keep the ";" / GO that closes the statement in the task, if it's right there.
+    const tail = text.slice(end).match(/^[ \t]*;?(?:\s*\n[ \t]*GO\b)?/i)
+    if (tail) end += tail[0].length
+    best = text
+      .slice(pos[at], end)
+      .split("\n")
+      .map((l) => l.replace(/\s+$/, ""))
+      .filter((l, i, all) => l !== "" || (i > 0 && all[i - 1] !== "")) // collapse blank-line runs (HTML doubles them)
+      .join("\n")
+      .trim()
+  }
+  return best
+}
+
+/**
  * The key as written in the task, or null if it isn't there word for word.
  * For a nested key ("Azure:ServiceBus:Enabled") the whole top-level block
  * ("Azure": {…}) is returned — that is what gets pasted into the file.
