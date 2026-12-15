@@ -772,7 +772,7 @@ export function renderSqlFile(items: SqlScript[], texts: PackTaskText[]): string
       `-- Task #${q.taskId} — ${q.taskTitle.replace(/\s+/g, " ")}`,
       q.source === "attachment"
         ? `-- attached file: ${q.name}  (task changed ${dateOnly(changed.get(q.taskId))})`
-        : `-- ${q.kind}${q.name ? `: ${q.name}` : ""}  (from ${q.source}, task changed ${dateOnly(changed.get(q.taskId))})`,
+        : `-- ${q.kind}${q.name ? `: ${q.name}` : ""}  (from ${found?.from ?? q.source}, task changed ${dateOnly(changed.get(q.taskId))})`,
       ...(q.replaces?.length ? [`-- latest version — replaces older version(s) from task ${q.replaces.map((i) => `#${i}`).join(", ")}`] : []),
       ...(exact ? [] : ["-- !! NOT word for word: this script was reworded or put together by the AI — compare with the task before running"]),
       ...(found?.corrected ? ["-- (the AI's copy had small typos — this is the task's own text)"] : []),
@@ -970,7 +970,8 @@ export function renderChecklist(a: {
           continue
         }
         const rp = q.replaces?.length ? `   (latest — replaces ${q.replaces.map((i) => `#${i}`).join(", ")})` : ""
-        out.push(`      [ ] ${q.kind}${q.name ? `  ${q.name}` : ""}${rp}`)
+        const from = findSqlInTask(verbatimSources(t), q.sql)?.from
+        out.push(`      [ ] ${q.kind}${q.name ? `  ${q.name}` : ""}${from ? `   (from ${from})` : ""}${rp}`)
       }
     }
     if (missed.length) {
@@ -1021,7 +1022,14 @@ function changeWhen(c: KeyChange, text: PackTaskText | undefined): { order: stri
 
 /** A task's texts for findVerbatim: description first, then comments / attached files by date. */
 function verbatimSources(t: PackTaskText): VerbatimSource[] {
-  return [{ text: t.description, date: "" }, ...t.comments.map((m) => ({ text: m.text, date: m.date || "9999" }))]
+  return [
+    { text: t.description, date: "", label: "description" },
+    ...t.comments.map((m) =>
+      m.author.startsWith(ATTACHMENT_AUTHOR)
+        ? { text: m.text, date: m.date || "9999", label: `attached file ${m.author.slice(ATTACHMENT_AUTHOR.length)}` }
+        : { text: m.text, date: m.date || "9999", label: m.date ? `comment ${dateOnly(m.date)}` : "comment" },
+    ),
+  ]
 }
 
 /** Keys set to different values (in different tasks, or within one task); the newest wins. */

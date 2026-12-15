@@ -15,6 +15,8 @@ export interface VerbatimSource {
   text: string
   /** ISO date; later sources win when several hold the same key. "" = description. */
   date: string
+  /** Where the text is, for headers: "description", "comment 2026-10-23", "attached file x.txt". */
+  label?: string
 }
 
 const MAX_BLOCK = 20_000
@@ -158,12 +160,16 @@ function bestPrefix(want: string, text: string, max: number): { dist: number; le
  * the task's own text is still returned — never the model's — with
  * `corrected: true`. Larger differences return null.
  */
-export function findSqlInTask(sources: VerbatimSource[], sql: string): { text: string; corrected: boolean } | null {
+export function findSqlInTask(
+  sources: VerbatimSource[],
+  sql: string,
+): { text: string; corrected: boolean; from?: string } | null {
   const want = sql.replace(/\s+/g, "").replace(/(;|go)+$/i, "").toLowerCase()
   if (want.length < 6) return null
   const ordered = [...sources].sort((a, b) => (a.date || "").localeCompare(b.date || ""))
   let exact: string | null = null
-  let near: { text: string; dist: number } | null = null
+  let exactFrom: string | undefined
+  let near: { text: string; dist: number; from?: string } | null = null
   for (const src of ordered) {
     const text = plainText(src.text)
     // Non-whitespace characters and where each one sits in the original.
@@ -190,6 +196,7 @@ export function findSqlInTask(sources: VerbatimSource[], sql: string): { text: s
     const at = squeezed.indexOf(want)
     if (at >= 0) {
       exact = slice(at, at + want.length) // later sources overwrite earlier ones
+      exactFrom = src.label
       continue
     }
     if (exact || want.length > 12_000) continue
@@ -208,11 +215,11 @@ export function findSqlInTask(sources: VerbatimSource[], sql: string): { text: s
     for (const s of starts) {
       const window = squeezed.slice(s, s + want.length + allowed)
       const m = bestPrefix(want, window, allowed)
-      if (m && m.dist <= allowed && (!near || m.dist < near.dist)) near = { text: slice(s, s + m.len), dist: m.dist }
+      if (m && m.dist <= allowed && (!near || m.dist < near.dist)) near = { text: slice(s, s + m.len), dist: m.dist, from: src.label }
     }
   }
-  if (exact) return { text: exact, corrected: false }
-  if (near) return { text: near.text, corrected: near.dist > 0 }
+  if (exact) return { text: exact, corrected: false, from: exactFrom }
+  if (near) return { text: near.text, corrected: near.dist > 0, from: near.from }
   return null
 }
 
