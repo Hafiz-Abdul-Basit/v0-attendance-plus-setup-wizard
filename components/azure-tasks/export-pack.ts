@@ -26,6 +26,7 @@ import JSZip from "jszip"
 import { loadAiCache, saveAiCache } from "./ai-cache"
 import { ATTACHMENT_AUTHOR, flatten } from "@/lib/key-changes-ai"
 import { localExtract } from "./local-extract"
+import { findVerbatim, type VerbatimSource } from "./verbatim"
 import { extractWithOllama, isTeamModel, modelLabel, OLLAMA_BATCH_CHARS, OLLAMA_BATCH_MAX_TASKS } from "./ollama"
 import type { AzureWorkItem } from "./types"
 
@@ -1128,7 +1129,10 @@ export function renderKeyChangesTxt(changes: KeyChange[], texts: PackTaskText[],
     ` KEY CHANGES${rangeLabel ? `   ${rangeLabel.replace("_to_", "  ->  ")}` : ""}`,
     ` ${latest.size} key${latest.size === 1 ? "" : "s"} in ${ordered.length} place${ordered.length === 1 ? "" : "s"}`,
     LINE,
-    " How to read:   [ADD #1367]  Name = value",
+    " How to read:   [ADD #1367]  \"Name\": \"value\"",
+    "                 Keys are copied EXACTLY as written in the task — paste / replace as is.",
+    "                 A nested key shows its whole block (e.g. \"Azure\": { … }).",
+    "                 Lines marked (not word for word) were reworded — check the task.",
     "                 ADD = new key   UPDATE = change an existing key   REMOVE = delete it",
     "                 #1367 = the task to open for details",
     " Same key changed in several tasks? Only the NEWEST value is listed.",
@@ -1138,22 +1142,43 @@ export function renderKeyChangesTxt(changes: KeyChange[], texts: PackTaskText[],
   ordered.forEach((g, i) => out.push(`   ${i + 1}. ${g.head}   (${g.items.length} key${g.items.length === 1 ? "" : "s"})`))
   out.push("")
 
+  const textById = new Map(texts.map((t) => [t.id, t]))
+  const sourcesOf = (id: number): VerbatimSource[] => {
+    const t = textById.get(id)
+    return t ? [{ text: t.description, date: "" }, ...t.comments.map((m) => ({ text: m.text, date: m.date || "9999" }))] : []
+  }
+
   ordered.forEach((g, i) => {
     out.push(THIN, ` ${i + 1}. ${g.head}`, THIN)
+    /** Blocks already printed in this place, by task — several keys often share one block. */
+    const printed = new Map<string, string>()
     for (const { id, c } of g.items.sort((a, b) => a.c.key.localeCompare(b.c.key))) {
       const tag = `[${c.action === "add" ? "ADD" : c.action === "update" ? "UPDATE" : c.action === "remove" ? "REMOVE" : "SET"} #${c.taskId}]`
       const pad = " ".repeat(Math.max(2, 16 - tag.length))
       const indent = " ".repeat(tag.length + pad.length)
-      if (c.action === "remove") {
+      const exact = c.action === "remove" ? null : findVerbatim(sourcesOf(c.taskId), c.key, c.value)
+      if (exact) {
+        // Exactly as written in the task — ready to copy and paste.
+        const seen = printed.get(`${c.taskId}|${exact}`)
+        if (seen) {
+          out.push(`${tag}${pad}${c.key}   (in the "${seen}" block above)`)
+        } else if (!exact.includes("\n")) {
+          out.push(`${tag}${pad}${exact}`)
+        } else {
+          printed.set(`${c.taskId}|${exact}`, exact.split(/["':=\s]/).filter(Boolean)[0] ?? c.key)
+          out.push(`${tag}${pad}${c.key}   — copy as written in the task:`)
+          for (const l of exact.split("\n")) out.push(`${indent}${l}`)
+        }
+      } else if (c.action === "remove") {
         out.push(`${tag}${pad}${c.key}   (remove this key)`)
       } else if (!c.value.trim()) {
         out.push(`${tag}${pad}${c.key} = (value not stated in the task)`)
       } else {
         const f = formatKeyValue(c.value)
         if (f.inline !== null) {
-          out.push(`${tag}${pad}${c.key} = ${f.inline}`)
+          out.push(`${tag}${pad}${c.key} = ${f.inline}   (not word for word — check the task)`)
         } else {
-          out.push(`${tag}${pad}${c.key} =`)
+          out.push(`${tag}${pad}${c.key} =   (not word for word — check the task)`)
           for (const l of f.block) out.push(`${indent}${l}`)
         }
       }
