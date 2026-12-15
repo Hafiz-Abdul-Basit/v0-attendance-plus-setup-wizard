@@ -167,9 +167,15 @@ export function AzureTaskQuickRanges({
               "px-3 py-1 rounded-full text-xs font-medium transition-colors border",
               sinceActive
                 ? "bg-emerald-600 text-white border-emerald-600"
-                : "bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-emerald-100",
+                : "bg-gray-50 text-gray-700 border-gray-200 hover:bg-emerald-50 hover:border-emerald-200 hover:text-emerald-800",
             )}
           >
+            <span
+              className={cn(
+                "mr-1.5 inline-block h-1.5 w-1.5 rounded-full align-middle",
+                sinceActive ? "bg-white" : "bg-emerald-500",
+              )}
+            />
             Since last export ({new Date(sinceFrom).toLocaleDateString(undefined, { month: "short", day: "numeric" })})
           </button>
         ) : null}

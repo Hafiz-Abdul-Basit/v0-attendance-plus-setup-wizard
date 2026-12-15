@@ -48,6 +48,7 @@ import { cn } from "@/lib/utils"
 import { useAzureTaskComments } from "@/hooks/use-azure-tasks"
 import { AzureTaskCommentsSection } from "./AzureTaskCommentsSection"
 import { localExtract } from "./local-extract"
+import { findJsonKeys, type JsonKey } from "./task-keys"
 import {
   avatarColor,
   copyText,
@@ -97,7 +98,7 @@ export function AzureTaskDetail({
   const found = React.useMemo(() => {
     if (!isDetailLoaded) return null
     try {
-      return localExtract([
+      const base = localExtract([
         {
           id: task.id,
           title: task.title,
@@ -105,11 +106,24 @@ export function AzureTaskDetail({
           comments: commentsState.comments.map((c) => ({ text: c.text, author: c.createdBy?.displayName })),
         },
       ])
+      // Plus JSON-style "Key": value lines the rules above don't catch.
+      let json: JsonKey[] = []
+      try {
+        const known = new Set(base.changes.map((c) => c.key.toLowerCase()))
+        json = findJsonKeys(
+          task.description,
+          commentsState.comments.filter((c) => !c.isDeleted).map((c) => ({ text: c.text, date: c.createdDate })),
+        ).filter((k) => !known.has(k.key.toLowerCase()))
+      } catch {
+        /* preview only */
+      }
+      return { ...base, json }
     } catch {
-      return { changes: [], sql: [] }
+      return { changes: [], sql: [], json: [] as JsonKey[] }
     }
   }, [isDetailLoaded, task.id, task.title, task.description, commentsState.comments])
-  const foundCount = found ? found.changes.length + found.sql.length : null
+  const keyTotal = found ? found.changes.length + found.json.length : null
+  const foundCount = found ? found.changes.length + found.json.length + found.sql.length : null
 
   const tabs: Array<{ id: DetailTab; label: string; icon: React.ComponentType<{ className?: string }>; count?: number | null }> = [
     { id: "overview", label: "Overview", icon: Eye },
@@ -183,7 +197,7 @@ export function AzureTaskDetail({
             isDetailLoaded={isDetailLoaded}
             commentCount={commentsState.isLoading ? null : commentsState.total}
             attachmentCount={attachmentCount}
-            keyCount={found?.changes.length ?? null}
+            keyCount={keyTotal}
             sqlCount={found?.sql.length ?? null}
             onTabChange={onTabChange}
           />
@@ -913,10 +927,10 @@ function Lightbox({
 
 // ------------------------------------------------------------- Keys & SQL
 
-type Found = ReturnType<typeof localExtract>
+type Found = ReturnType<typeof localExtract> & { json: JsonKey[] }
 
 function KeysTab({ found, commentsLoading }: { found: Found; commentsLoading: boolean }) {
-  const { changes, sql } = found
+  const { changes, sql, json } = found
   const sourceBadge = (s: string) => (
     <span className="rounded bg-gray-100 px-1.5 py-px text-[9px] font-semibold uppercase tracking-wider text-gray-500">{s}</span>
   )
@@ -929,10 +943,27 @@ function KeysTab({ found, commentsLoading }: { found: Found; commentsLoading: bo
       </p>
 
       <div>
-        <SectionLabel icon={KeyRound}>Config keys ({changes.length})</SectionLabel>
-        {changes.length === 0 ? (
+        <SectionLabel icon={KeyRound}>Config keys ({changes.length + json.length})</SectionLabel>
+        {json.length > 0 ? (
+          <ul className="mb-2 space-y-2">
+            {json.map((k) => (
+              <li key={k.key} className="overflow-hidden rounded-xl border border-gray-200 bg-white transition-shadow hover:shadow-sm">
+                <div className="flex flex-wrap items-center gap-1.5 px-3 pt-2.5">
+                  <span className="rounded-full bg-amber-50 px-2 py-0.5 text-[10px] font-semibold text-amber-700 ring-1 ring-amber-200">JSON</span>
+                  {k.location ? <span className="min-w-0 truncate text-[11px] text-gray-600">{k.location}</span> : null}
+                  <span className="ml-auto">{sourceBadge(k.source)}</span>
+                  <CopyButton text={k.snippet} label="Copy" />
+                </div>
+                <pre className="mx-3 mb-3 mt-1.5 max-h-60 overflow-auto rounded-lg bg-gray-50 px-2.5 py-1.5 font-mono text-xs leading-relaxed text-gray-900">
+                  {k.snippet}
+                </pre>
+              </li>
+            ))}
+          </ul>
+        ) : null}
+        {changes.length === 0 && json.length === 0 ? (
           <div className="text-xs italic text-gray-400">No config keys spotted.</div>
-        ) : (
+        ) : changes.length === 0 ? null : (
           <ul className="space-y-2">
             {changes.map((c, i) => (
               <li key={i} className="rounded-xl border border-gray-200 bg-white p-3 transition-shadow hover:shadow-sm">
