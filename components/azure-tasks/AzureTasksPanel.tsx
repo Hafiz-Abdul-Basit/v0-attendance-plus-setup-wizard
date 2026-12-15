@@ -35,7 +35,7 @@
 
 import * as React from "react"
 import { useSession } from "next-auth/react"
-import { BarChart3, Check, History, ListChecks, Loader2, PackageOpen, RefreshCw, Sparkles } from "lucide-react"
+import { BarChart3, Check, History, Keyboard, ListChecks, Loader2, PackageOpen, RefreshCw, Sparkles } from "lucide-react"
 import { toast } from "sonner"
 import Link from "next/link"
 
@@ -52,7 +52,7 @@ import { AzureTaskClientPicker } from "./AzureTaskClientPicker"
 import { AzureTaskDeliveriesDialog } from "./AzureTaskDeliveriesDialog"
 import { AzureTaskExportHistory } from "./AzureTaskExportHistory"
 import { AzureTaskInsights } from "./AzureTaskInsights"
-import { AzureTaskDrawer } from "./AzureTaskDrawer"
+import { AzureTaskDrawer, Kbd } from "./AzureTaskDrawer"
 import { useExportPackActions } from "./ExportPackProvider"
 import { AzureTaskKpiStrip } from "./AzureTaskKpiStrip"
 import {
@@ -66,6 +66,7 @@ import { getLastExport } from "./pack-state"
 import { useExportStoreSelector } from "./use-export-pack"
 import {
   AzureTaskTable,
+  sortAzureTasks,
   type AzureTaskSort,
   type SortDir,
   type AzureTaskSortKey,
@@ -228,6 +229,48 @@ function AzureTasksPanelInner() {
   // Cache of relation-expanded work items, keyed by id. Persisted across
   // re-renders so opening the same row twice doesn't refetch.
   const [expandedTasks, setExpandedTasks] = React.useState<Record<number, AzureWorkItem>>({})
+  // Keyboard-highlighted row (j / k) and the drawer's wide mode.
+  const [activeTaskId, setActiveTaskId] = React.useState<number | null>(null)
+  const [drawerWide, setDrawerWide] = React.useState(false)
+  React.useEffect(() => {
+    try {
+      setDrawerWide(window.localStorage.getItem("az-task-drawer-wide") === "1")
+    } catch {
+      /* ignore */
+    }
+  }, [])
+  const toggleDrawerWide = React.useCallback(() => {
+    setDrawerWide((w) => {
+      try {
+        window.localStorage.setItem("az-task-drawer-wide", w ? "0" : "1")
+      } catch {
+        /* ignore */
+      }
+      return !w
+    })
+  }, [])
+
+  // Deep link: /azure-tasks?task=123 opens that task's detail panel, and the
+  // URL follows the open task so it can be copied / bookmarked.
+  React.useEffect(() => {
+    const raw = new URLSearchParams(window.location.search).get("task")
+    if (raw && /^\d{1,9}$/.test(raw)) {
+      const id = parseInt(raw, 10)
+      setExpandedTaskId(id)
+      setActiveTaskId(id)
+    }
+  }, [])
+  const didMountUrlSync = React.useRef(false)
+  React.useEffect(() => {
+    if (!didMountUrlSync.current) {
+      didMountUrlSync.current = true
+      return
+    }
+    const url = new URL(window.location.href)
+    if (expandedTaskId == null) url.searchParams.delete("task")
+    else url.searchParams.set("task", String(expandedTaskId))
+    window.history.replaceState(window.history.state, "", url.toString())
+  }, [expandedTaskId])
 
   // Snip chatbot bridge: the chat widget navigates here using URL
   // params (?search, ?daysBack, ?from, ?to). The `useQueryState`
@@ -391,6 +434,68 @@ function AzureTasksPanelInner() {
     })
   }, [swr.tasks, extra.attachments])
   const clientFilterActive = Boolean(extra.attachments)
+  // Same order as the table, so j / k and prev / next follow the screen.
+  const orderedTasks = React.useMemo(
+    () => sortAzureTasks(visibleTasks, sort.key, sort.dir),
+    [visibleTasks, sort.key, sort.dir],
+  )
+
+  // Open a task in the drawer (re-fetching a copy that came back without
+  // relations, typically a PAT scope gap that has since been fixed).
+  const expandedTasksRef = React.useRef(expandedTasks)
+  expandedTasksRef.current = expandedTasks
+  const openTask = React.useCallback((id: number) => {
+    if (expandedTasksRef.current[id]?.relationsUnavailable) {
+      setExpandedTasks((map) => {
+        const next = { ...map }
+        delete next[id]
+        return next
+      })
+    }
+    setExpandedTaskId(id)
+    setActiveTaskId(id)
+  }, [])
+
+  // Keyboard: j / k (or ↓ / ↑) move, Enter opens, "/" focuses search.
+  // While the drawer is open, moving also switches the drawer's task.
+  const navRef = React.useRef({ orderedTasks, activeTaskId, expandedTaskId, view })
+  navRef.current = { orderedTasks, activeTaskId, expandedTaskId, view }
+  React.useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey) return
+      const t = e.target as HTMLElement | null
+      if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT" || t.isContentEditable)) return
+      if (document.querySelector("[role=dialog][data-state=open], [role=dialog][aria-modal=true]")) return
+      const { orderedTasks: list, activeTaskId: act, expandedTaskId: open, view: v } = navRef.current
+      if (v !== "tasks") return
+      if (e.key === "/") {
+        const input = document.querySelector<HTMLInputElement>('input[aria-label="Search work items"]')
+        if (input) {
+          e.preventDefault()
+          input.focus()
+        }
+        return
+      }
+      if (list.length === 0) return
+      const cur = open ?? act
+      const idx = cur == null ? -1 : list.findIndex((x) => x.id === cur)
+      let nextIdx: number | null = null
+      if (e.key === "j" || e.key === "ArrowDown") nextIdx = idx < 0 ? 0 : Math.min(list.length - 1, idx + 1)
+      else if (e.key === "k" || e.key === "ArrowUp") nextIdx = idx < 0 ? 0 : Math.max(0, idx - 1)
+      else if (e.key === "Enter" && open == null && act != null && !(t && t.closest("button, a"))) {
+        e.preventDefault()
+        openTask(act)
+        return
+      }
+      if (nextIdx == null) return
+      e.preventDefault()
+      const id = list[nextIdx].id
+      if (open != null) openTask(id)
+      else setActiveTaskId(id)
+    }
+    window.addEventListener("keydown", onKey)
+    return () => window.removeEventListener("keydown", onKey)
+  }, [openTask])
 
   // ---- Export pack ----
   // The run lives in export-store.ts and the island in its own React root on
@@ -506,6 +611,7 @@ function AzureTasksPanelInner() {
       toast.error("Export not recorded for the client", { description: recordError })
     }
   }, [packStatus, recordError, refreshClients])
+  const closeDrawer = React.useCallback(() => setExpandedTaskId(null), [])
   const isAuthed = status === "authenticated"
   const isAuthLoading = status === "loading"
 
@@ -553,19 +659,15 @@ function AzureTasksPanelInner() {
   // drop the cached copy so the next fetch re-tries all the relations
   // paths against the freshly-fixed PAT.
   const handleRowToggle = (task: AzureWorkItem) => {
-    setExpandedTaskId((prev) => {
-      if (prev === task.id) return null
-      const cached = expandedTasks[task.id]
-      if (cached?.relationsUnavailable) {
-        setExpandedTasks((map) => {
-          const next = { ...map }
-          delete next[task.id]
-          return next
-        })
-      }
-      return task.id
-    })
+    if (expandedTaskId === task.id) {
+      setExpandedTaskId(null)
+      return
+    }
+    openTask(task.id)
   }
+
+  const openIndex = expandedTaskId == null ? -1 : orderedTasks.findIndex((t) => t.id === expandedTaskId)
+  const previewTask = openIndex >= 0 ? orderedTasks[openIndex] : swr.tasks.find((t) => t.id === expandedTaskId)
 
   const handleExpansionRetry = () => {
     if (expandedTaskId != null) {
@@ -609,6 +711,7 @@ function AzureTasksPanelInner() {
   // for a second empty-state footer.)
   const showCaughtUp = !swr.hasMore && swr.tasks.length > 0 && !swr.isLoading
   const shownCount = clientFilterActive ? visibleTasks.length : swr.total
+  const qaInView = qaIds ? visibleTasks.reduce((n, t) => n + (qaIds.has(t.id) ? 1 : 0), 0) : 0
 
   return (
     // Full-viewport layout. The page-level <header> is sticky
@@ -617,17 +720,25 @@ function AzureTasksPanelInner() {
     // strip); the table fills the remaining height via `flex-1`.
     <div
       className={cn(
-        "flex flex-col h-[calc(100vh-65px)] transition-[padding] duration-200",
-        expandedTaskId != null && "lg:pr-[560px]",
+        "flex flex-col h-[calc(100vh-65px)] transition-[padding] duration-300 ease-out",
+        expandedTaskId != null && (drawerWide ? "lg:pr-[920px]" : "lg:pr-[600px]"),
       )}
     >
       {/* One-line header: title, KPI tiles, client, Export pack, refresh. */}
-      <div className="bg-white border-b border-gray-200 px-4 lg:px-6 py-2.5 flex items-center gap-3 flex-wrap xl:flex-nowrap">
+      <div className="relative bg-white/90 backdrop-blur border-b border-gray-200 px-4 lg:px-6 py-2.5 flex items-center gap-3 flex-wrap xl:flex-nowrap">
+        <div className="pointer-events-none absolute inset-x-0 top-0 h-0.5 bg-gradient-to-r from-blue-500 via-indigo-500 to-violet-500" />
         <div className="flex items-center gap-2.5 shrink-0">
-          <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-blue-500 to-indigo-600 flex items-center justify-center shadow-md">
+          <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-blue-500 via-indigo-500 to-violet-600 flex items-center justify-center shadow-md shadow-indigo-200">
             <Sparkles className="w-5 h-5 text-white" />
           </div>
-          <h1 className="text-lg font-bold text-gray-900 whitespace-nowrap">Azure Tasks</h1>
+          <div className="leading-tight">
+            <h1 className="text-lg font-bold text-gray-900 whitespace-nowrap">Azure Tasks</h1>
+            <div className="text-[11px] text-gray-500 whitespace-nowrap">
+              {swr.isLoading && swr.tasks.length === 0
+                ? "Loading work items…"
+                : `${shownCount.toLocaleString()} work item${shownCount === 1 ? "" : "s"}${qaIds ? ` · ${qaInView} in QA sheet` : ""}`}
+            </div>
+          </div>
         </div>
         <AzureTaskKpiStrip summary={swr.summary} isLoading={swr.isLoading} className="flex-nowrap" />
         <div className="flex-1" />
@@ -718,6 +829,20 @@ function AzureTasksPanelInner() {
             <ResultsTab active={view === "tasks"} onClick={() => setView("tasks")} icon={ListChecks} label="Tasks" count={shownCount} />
             <ResultsTab active={view === "history"} onClick={() => setView("history")} icon={History} label="Export history" />
             <ResultsTab active={view === "insights"} onClick={() => setView("insights")} icon={BarChart3} label="Insights" />
+            {view === "tasks" ? (
+              <div className="ml-auto hidden items-center gap-1.5 pr-2 text-[11px] text-gray-400 md:flex" title="Keyboard shortcuts">
+                <Keyboard className="h-3.5 w-3.5" />
+                <Kbd>j</Kbd>
+                <Kbd>k</Kbd>
+                move
+                <span className="text-gray-300">·</span>
+                <Kbd>Enter</Kbd>
+                open
+                <span className="text-gray-300">·</span>
+                <Kbd>/</Kbd>
+                search
+              </div>
+            ) : null}
           </div>
           <div className="flex-1 min-h-0">
             {/* Tasks stays mounted (hidden) so scroll position and loaded pages survive tab switches. */}
@@ -735,6 +860,8 @@ function AzureTasksPanelInner() {
                 sort={sort}
                 onSortChange={setSort}
                 expansion={expansionState}
+                activeTaskId={activeTaskId}
+                compact={expandedTaskId != null}
                 onRowToggle={handleRowToggle}
                 onRetry={handleRefresh}
                 // The sentinel sits *inside* the scroll container so the
@@ -800,10 +927,17 @@ function AzureTasksPanelInner() {
       <AzureTaskDrawer
         taskId={expandedTaskId}
         task={expandedTaskId != null ? expandedTasks[expandedTaskId] : undefined}
+        previewTask={previewTask}
         isLoading={expansion.isLoading}
         isError={expansion.isError}
         onRetry={handleExpansionRetry}
-        onClose={() => setExpandedTaskId(null)}
+        onClose={closeDrawer}
+        position={openIndex >= 0 ? { index: openIndex, total: orderedTasks.length } : undefined}
+        onPrev={openIndex > 0 ? () => openTask(orderedTasks[openIndex - 1].id) : undefined}
+        onNext={openIndex >= 0 && openIndex < orderedTasks.length - 1 ? () => openTask(orderedTasks[openIndex + 1].id) : undefined}
+        inQa={qaIds && expandedTaskId != null ? qaIds.has(expandedTaskId) : undefined}
+        wide={drawerWide}
+        onToggleWide={toggleDrawerWide}
       />
     </div>
   )
@@ -833,7 +967,7 @@ function ResultsTab({
         "inline-flex items-center gap-1.5 px-3 py-2.5 text-sm font-medium border-b-2 -mb-px transition-colors",
         active
           ? "border-blue-600 text-blue-700"
-          : "border-transparent text-gray-500 hover:text-gray-800",
+          : "border-transparent text-gray-500 hover:text-gray-800 hover:border-gray-300",
       )}
     >
       <Icon className="w-4 h-4" />

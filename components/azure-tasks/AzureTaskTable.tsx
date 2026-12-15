@@ -1,30 +1,39 @@
 "use client"
 
 /**
- * AzureTaskTable — sortable, paginated table of Azure work items.
+ * AzureTaskTable — sortable list of Azure work items.
  *
- * Mirrors the table styling in `components/admin/AdminPanel.tsx`:
- *   - `overflow-x-auto` wrapper, `w-full text-sm`
- *   - `bg-gray-50` header row, uppercase tracking-wider text
- *   - `divide-y divide-gray-100` body, `hover:bg-gray-50` on rows
+ *   - Sticky header inside the panel's scroller.
+ *   - Type icon, state pill with dot, QA badge, assignee avatar, due badge.
+ *   - Click a row (or Enter on the keyboard-active row) to open the detail
+ *     panel; the panel owns j / k navigation and tells us which row is
+ *     "active" so it gets a focus ring and is scrolled into view.
+ *   - Hover a row for a moment → quick peek card with the description.
+ *   - Hover actions: copy link, open in Azure DevOps.
  *
- * Sort is client-side (the data is already ≤ pageSize, so this is
- * trivial). The header cells are buttons that toggle the sort key
- * and direction via the controlled `onSortChange` callback.
- *
- * Row expansion: when a row's id matches `expandedTaskId`, the row
- * renders an inline expansion beneath it (no modal). The expansion
- * pulls from `expandedTasks[id]` if available (single-item fetch with
- * relations), otherwise shows a placeholder while loading.
- *
- * Empty and loading states are handled inline so the parent can keep
- * the panel composition simple.
+ * Sort is client-side; the panel uses `sortAzureTasks` too so prev / next
+ * follows the order on screen.
  */
 
 import * as React from "react"
-import { ArrowDown, ArrowUp, ArrowUpDown, ChevronRight, Inbox, Loader2, Paperclip } from "lucide-react"
+import { ArrowDown, ArrowUp, ArrowUpDown, ExternalLink, Inbox, Link2, Loader2, MessageSquare, Paperclip } from "lucide-react"
+import { toast } from "sonner"
 
 import { cn } from "@/lib/utils"
+import {
+  STATE_STYLE,
+  avatarColor,
+  copyText,
+  dueLabel,
+  formatDate,
+  formatRelative,
+  initials,
+  iterationShort,
+  priorityStyle,
+  stateTone,
+  taskDeepLink,
+  typeMeta,
+} from "./task-ui"
 import type { AzureWorkItem } from "./types"
 
 export type AzureTaskSortKey =
@@ -71,115 +80,28 @@ interface AzureTaskTableProps {
   expansion: AzureTaskExpansionState
   onRowToggle: (task: AzureWorkItem) => void
   onRetry?: () => void
-  /**
-   * Lazy-load sentinel — rendered as the last child of the scroll
-   * container. The parent IntersectionObserver watches this element.
-   * Should be a no-op element (e.g. an empty `<div>`) when there's
-   * nothing to load; the parent decides.
-   */
+  /** Lazy-load sentinel — rendered after the rows, inside the scroll container. */
   scrollSentinel?: React.ReactNode
-  /**
-   * End-of-list "all caught up" footer — rendered after the sentinel.
-   * The parent decides whether it's visible (typically when
-   * `hasMore === false` and we have at least one row).
-   */
+  /** End-of-list footer. */
   caughtUp?: React.ReactNode
-  /** Drop the outer card chrome (border, radius, shadow) when the table sits inside another card. */
+  /** Drop the outer card chrome when the table sits inside another card. */
   bare?: boolean
-  /** Task IDs in the QA sheet; those rows get a "QA" badge. Undefined = don't show badges. */
+  /** Task IDs in the QA sheet; undefined = don't show badges. */
   qaIds?: ReadonlySet<number>
+  /** Keyboard-highlighted row (j / k). */
+  activeTaskId?: number | null
+  /** Rows hovered get prefetched by the parent (optional). */
+  onRowHover?: (task: AzureWorkItem) => void
+  /** Detail panel is open beside the list: hide the less important columns. */
+  compact?: boolean
 }
 
 const columnHeaderClass =
-  "px-4 py-3 text-left text-xs font-semibold text-gray-600 uppercase tracking-wider select-none"
+  "px-3 py-2.5 text-left text-[11px] font-semibold text-gray-500 uppercase tracking-wider select-none whitespace-nowrap"
 
-const cellClass = "px-4 py-3 text-sm text-gray-900 align-top"
+const cellClass = "px-3 py-2.5 text-sm text-gray-900 align-middle"
 
-function stateChipClass(state: string): string {
-  const s = state.toLowerCase()
-  if (s === "done" || s === "closed" || s === "resolved" || s === "completed") {
-    return "bg-emerald-100 text-emerald-800 border-emerald-200"
-  }
-  if (s === "active" || s === "in progress") {
-    return "bg-blue-100 text-blue-800 border-blue-200"
-  }
-  if (s === "new" || s === "to do") {
-    return "bg-gray-100 text-gray-700 border-gray-200"
-  }
-  if (s === "blocked" || s === "impediment") {
-    return "bg-red-100 text-red-800 border-red-200"
-  }
-  return "bg-indigo-100 text-indigo-800 border-indigo-200"
-}
-
-function formatDate(iso: string | null | undefined): string {
-  if (!iso) return "—"
-  const d = new Date(iso)
-  if (Number.isNaN(d.getTime())) return "—"
-  return d.toLocaleDateString(undefined, {
-    year: "numeric",
-    month: "short",
-    day: "numeric",
-  })
-}
-
-/** True if the state represents a not-done outcome. */
-function isOpenState(state: string): boolean {
-  const s = state.toLowerCase()
-  return !(s === "done" || s === "closed" || s === "resolved" || s === "completed")
-}
-
-/**
- * Returns "Overdue", "Due today", "Due in Nd" for open work items, or null
- * otherwise. Helps a row reader see urgency without opening the dialog.
- */
-function overdueLabel(targetIso: string, state: string): string | null {
-  if (!isOpenState(state)) return null
-  const target = new Date(targetIso)
-  if (Number.isNaN(target.getTime())) return null
-  const startOfToday = new Date()
-  startOfToday.setHours(0, 0, 0, 0)
-  const startOfTarget = new Date(target)
-  startOfTarget.setHours(0, 0, 0, 0)
-  const diffDays = Math.round(
-    (startOfTarget.getTime() - startOfToday.getTime()) / 86_400_000,
-  )
-  if (diffDays < 0) return `Overdue ${Math.abs(diffDays)}d`
-  if (diffDays === 0) return "Due today"
-  if (diffDays <= 14) return `Due in ${diffDays}d`
-  return null
-}
-
-/**
- * Azure iteration paths look like `MyProject\\Team\\Sprint 23`.
- * For table display we drop the leading project/team segment(s) so
- * the column stays narrow. Hover shows the full path.
- */
-function iterationShort(path: string): string {
-  const parts = path.split("\\").filter(Boolean)
-  if (parts.length <= 1) return path
-  return parts.slice(-2).join("\\")
-}
-
-function formatRelative(iso: string | null | undefined): string {
-  if (!iso) return "—"
-  const d = new Date(iso)
-  if (Number.isNaN(d.getTime())) return "—"
-  const diffMs = d.getTime() - Date.now()
-  const absSec = Math.round(Math.abs(diffMs) / 1000)
-  const rtf = new Intl.RelativeTimeFormat("en", { numeric: "auto" })
-  if (absSec < 60) return rtf.format(Math.round(diffMs / 1000), "second")
-  if (absSec < 3600) return rtf.format(Math.round(diffMs / 60_000), "minute")
-  if (absSec < 86_400) return rtf.format(Math.round(diffMs / 3_600_000), "hour")
-  if (absSec < 604_800) return rtf.format(Math.round(diffMs / 86_400_000), "day")
-  return rtf.format(Math.round(diffMs / 604_800_000), "week")
-}
-
-function sortItems(
-  items: AzureWorkItem[],
-  key: AzureTaskSortKey,
-  dir: SortDir,
-): AzureWorkItem[] {
+export function sortAzureTasks(items: AzureWorkItem[], key: AzureTaskSortKey, dir: SortDir): AzureWorkItem[] {
   const sorted = [...items]
   const factor = dir === "asc" ? 1 : -1
   sorted.sort((a, b) => {
@@ -221,6 +143,13 @@ function valueFor(item: AzureWorkItem, key: AzureTaskSortKey): unknown {
   }
 }
 
+interface PeekState {
+  task: AzureWorkItem
+  top: number
+  left: number
+  above: boolean
+}
+
 export function AzureTaskTable({
   tasks,
   isLoading,
@@ -235,25 +164,58 @@ export function AzureTaskTable({
   caughtUp,
   bare,
   qaIds,
+  activeTaskId,
+  onRowHover,
+  compact,
 }: AzureTaskTableProps) {
-  const sorted = React.useMemo(
-    () => sortItems(tasks, sort.key, sort.dir),
-    [tasks, sort.key, sort.dir],
-  )
+  // Column visibility: in compact mode (detail panel open) only ID, title,
+  // state and changed stay, and only on very wide screens.
+  const col = {
+    state: compact ? "hidden xl:table-cell" : "hidden md:table-cell",
+    assignee: compact ? "hidden" : "hidden lg:table-cell",
+    changed: compact ? "hidden 2xl:table-cell" : "hidden md:table-cell",
+    created: compact ? "hidden" : "hidden 2xl:table-cell",
+    target: compact ? "hidden" : "hidden lg:table-cell",
+    iteration: compact ? "hidden" : "hidden xl:table-cell",
+  }
+  const sorted = React.useMemo(() => sortAzureTasks(tasks, sort.key, sort.dir), [tasks, sort.key, sort.dir])
+  const tbodyRef = React.useRef<HTMLTableSectionElement | null>(null)
+
+  // Keep the keyboard-active row in view.
+  React.useEffect(() => {
+    if (activeTaskId == null) return
+    const row = tbodyRef.current?.querySelector<HTMLElement>(`tr[data-task-id="${activeTaskId}"]`)
+    row?.scrollIntoView({ block: "nearest" })
+  }, [activeTaskId])
+
+  // Quick peek on hover.
+  const [peek, setPeek] = React.useState<PeekState | null>(null)
+  const peekTimer = React.useRef<ReturnType<typeof setTimeout> | null>(null)
+  const clearPeek = React.useCallback(() => {
+    if (peekTimer.current) clearTimeout(peekTimer.current)
+    peekTimer.current = null
+    setPeek(null)
+  }, [])
+  React.useEffect(() => clearPeek, [clearPeek])
+  const startPeek = (task: AzureWorkItem, el: HTMLElement) => {
+    if (peekTimer.current) clearTimeout(peekTimer.current)
+    peekTimer.current = setTimeout(() => {
+      if (!el.isConnected) return
+      const r = el.getBoundingClientRect()
+      const titleCell = el.children[1] as HTMLElement | undefined
+      const left = (titleCell?.getBoundingClientRect().left ?? r.left) + 36
+      const above = r.bottom + 220 > window.innerHeight
+      setPeek({ task, top: above ? r.top - 4 : r.bottom - 4, left: Math.min(left, window.innerWidth - 400), above })
+    }, 650)
+  }
 
   if (isError) {
     return (
-      <div className={cn("bg-white p-6 text-sm text-red-700", !bare && "border border-red-200 rounded-2xl shadow-sm")}>
-        <div className="font-medium mb-1">Could not load work items</div>
-        <div className="text-red-600 mb-3">
-          {errorMessage || "An unexpected error occurred while talking to Azure DevOps."}
-        </div>
+      <div className={cn("bg-white p-6 text-sm text-red-700", !bare && "rounded-2xl border border-red-200 shadow-sm")}>
+        <div className="mb-1 font-medium">Could not load work items</div>
+        <div className="mb-3 text-red-600">{errorMessage || "An unexpected error occurred while talking to Azure DevOps."}</div>
         {onRetry ? (
-          <button
-            type="button"
-            onClick={onRetry}
-            className="text-sm font-medium text-blue-600 hover:text-blue-800"
-          >
+          <button type="button" onClick={onRetry} className="text-sm font-medium text-blue-600 hover:text-blue-800">
             Try again
           </button>
         ) : null}
@@ -261,256 +223,269 @@ export function AzureTaskTable({
     )
   }
 
+  const header = (label: string, key: AzureTaskSortKey, className?: string) => (
+    <SortableHeader label={label} sortKey={key} sort={sort} onSortChange={onSortChange} className={className} />
+  )
+
   return (
-    <div className={cn("bg-white overflow-hidden", !bare && "border border-gray-200 rounded-2xl shadow-sm")}>
-      <div className="overflow-x-auto">
-        <table className="w-full text-sm">
-          <thead>
-            <tr className="bg-gray-50">
-              <th className={cn(columnHeaderClass, "w-10")} aria-label="Expand" />
-              <SortableHeader
-                label="ID"
-                sortKey="id"
-                sort={sort}
-                onSortChange={onSortChange}
-                className="w-16"
-              />
-              <SortableHeader
-                label="Title"
-                sortKey="title"
-                sort={sort}
-                onSortChange={onSortChange}
-              />
-              <SortableHeader
-                label="Type"
-                sortKey="type"
-                sort={sort}
-                onSortChange={onSortChange}
-                className="hidden md:table-cell"
-              />
-              <SortableHeader
-                label="State"
-                sortKey="state"
-                sort={sort}
-                onSortChange={onSortChange}
-                className="hidden md:table-cell"
-              />
-              <SortableHeader
-                label="Assignee"
-                sortKey="assignedTo"
-                sort={sort}
-                onSortChange={onSortChange}
-                className="hidden lg:table-cell"
-              />
-              <SortableHeader
-                label="Created"
-                sortKey="createdDate"
-                sort={sort}
-                onSortChange={onSortChange}
-                className="hidden lg:table-cell"
-              />
-              <SortableHeader
-                label="Changed"
-                sortKey="changedDate"
-                sort={sort}
-                onSortChange={onSortChange}
-                className="hidden md:table-cell"
-              />
-              <SortableHeader
-                label="Target"
-                sortKey="targetDate"
-                sort={sort}
-                onSortChange={onSortChange}
-                className="hidden lg:table-cell"
-              />
-              <SortableHeader
-                label="Iteration"
-                sortKey="iteration"
-                sort={sort}
-                onSortChange={onSortChange}
-                className="hidden xl:table-cell"
-              />
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-gray-100">
-            {isLoading && tasks.length === 0 ? (
-              Array.from({ length: 5 }).map((_, i) => (
-                <tr key={`skel-${i}`} className="animate-pulse">
-                  {Array.from({ length: 9 }).map((__, j) => (
-                    <td
-                      key={j}
-                      className={cn(cellClass, "hidden md:table-cell")}
-                    >
-                      <div className="h-4 w-16 bg-gray-100 rounded" />
-                    </td>
-                  ))}
-                </tr>
-              ))
-            ) : sorted.length === 0 ? (
-              <tr>
-                <td colSpan={10} className="px-4 py-12 text-center text-gray-500">
-                  <div className="flex flex-col items-center gap-2">
-                    <Inbox className="w-8 h-8 text-gray-300" />
-                    <div className="font-medium text-gray-700">No work items match these filters</div>
-                    <div className="text-xs text-gray-500">
-                      Try clearing filters or expanding the date range.
+    <div className={cn("bg-white", !bare && "overflow-hidden rounded-2xl border border-gray-200 shadow-sm")}>
+      <table className="w-full border-separate border-spacing-0 text-sm" onMouseLeave={clearPeek}>
+        <thead className="sticky top-0 z-10">
+          <tr className="bg-gray-50/95 backdrop-blur supports-[backdrop-filter]:bg-gray-50/80 [&>th]:border-b [&>th]:border-gray-200">
+            {header("ID", "id", "w-[92px] pl-4")}
+            {header("Title", "title")}
+            {header("State", "state", cn(col.state, "w-[130px]"))}
+            {header("Assignee", "assignedTo", cn(col.assignee, "w-[170px]"))}
+            {header("Changed", "changedDate", cn(col.changed, "w-[120px]"))}
+            {header("Created", "createdDate", cn(col.created, "w-[120px]"))}
+            {header("Target", "targetDate", cn(col.target, "w-[120px]"))}
+            {header("Iteration", "iteration", cn(col.iteration, "w-[160px]"))}
+            <th className={cn(columnHeaderClass, "w-[72px]")} aria-label="Actions" />
+          </tr>
+        </thead>
+        <tbody ref={tbodyRef}>
+          {isLoading && tasks.length === 0 ? (
+            Array.from({ length: 8 }).map((_, i) => (
+              <tr key={`skel-${i}`} className="[&>td]:border-b [&>td]:border-gray-100">
+                <td className={cn(cellClass, "pl-4")}>
+                  <div className="h-4 w-14 animate-pulse rounded bg-gray-100" />
+                </td>
+                <td className={cellClass}>
+                  <div className="flex items-center gap-2.5">
+                    <div className="h-7 w-7 animate-pulse rounded-lg bg-gray-100" />
+                    <div className="flex-1 space-y-1.5">
+                      <div className="h-3.5 animate-pulse rounded bg-gray-100" style={{ width: `${55 + ((i * 17) % 35)}%` }} />
+                      <div className="h-2.5 w-24 animate-pulse rounded bg-gray-50" />
                     </div>
                   </div>
                 </td>
+                {Array.from({ length: 7 }).map((__, j) => (
+                  <td key={j} className={cn(cellClass, "hidden lg:table-cell")}>
+                    <div className="h-3.5 w-16 animate-pulse rounded bg-gray-100" />
+                  </td>
+                ))}
               </tr>
-            ) : (
-              sorted.map((task) => {
-                const isExpanded = expansion.expandedTaskId === task.id
-                return (
-                  <React.Fragment key={task.id}>
-                    <tr
-                      className={cn(
-                        "transition-colors cursor-pointer",
-                        isExpanded
-                          ? "bg-blue-50 hover:bg-blue-50 shadow-[inset_3px_0_0_0_rgb(37,99,235)]"
-                          : "hover:bg-gray-50",
-                      )}
-                      onClick={() => onRowToggle(task)}
-                    >
-                      <td className={cn(cellClass, "w-10 text-gray-500")}>
-                        <ChevronRight
+            ))
+          ) : sorted.length === 0 ? (
+            <tr>
+              <td colSpan={9} className="px-4 py-16 text-center text-gray-500">
+                <div className="flex flex-col items-center gap-2">
+                  <div className="flex h-14 w-14 items-center justify-center rounded-2xl bg-gray-50 ring-1 ring-gray-100">
+                    <Inbox className="h-7 w-7 text-gray-300" />
+                  </div>
+                  <div className="font-medium text-gray-700">No work items match these filters</div>
+                  <div className="text-xs text-gray-500">Try clearing filters or widening the date range.</div>
+                </div>
+              </td>
+            </tr>
+          ) : (
+            sorted.map((task) => {
+              const isOpen = expansion.expandedTaskId === task.id
+              const isActive = activeTaskId === task.id
+              const tone = STATE_STYLE[stateTone(task.state)]
+              const tm = typeMeta(task.type)
+              const TypeIcon = tm.icon
+              const due = dueLabel(task.targetDate, task.state)
+              const inQa = qaIds ? qaIds.has(task.id) : undefined
+              return (
+                <tr
+                  key={task.id}
+                  data-task-id={task.id}
+                  aria-selected={isOpen}
+                  className={cn(
+                    "group cursor-pointer transition-colors [&>td]:border-b [&>td]:border-gray-100",
+                    isOpen
+                      ? "bg-blue-50/80 [&>td:first-child]:shadow-[inset_3px_0_0_0_rgb(37,99,235)]"
+                      : isActive
+                        ? "bg-slate-50 [&>td:first-child]:shadow-[inset_3px_0_0_0_rgb(148,163,184)]"
+                        : "hover:bg-slate-50/80",
+                  )}
+                  onClick={() => {
+                    clearPeek()
+                    onRowToggle(task)
+                  }}
+                  onMouseEnter={(e) => {
+                    onRowHover?.(task)
+                    if (!isOpen && task.description) startPeek(task, e.currentTarget)
+                    else clearPeek()
+                  }}
+                >
+                  <td className={cn(cellClass, "pl-4")}>
+                    <div className="flex flex-col items-start gap-1">
+                      <span className="font-mono text-xs font-semibold text-gray-600">#{task.id}</span>
+                      {inQa === true ? (
+                        <span
+                          className="inline-flex items-center gap-0.5 rounded-full bg-emerald-500 px-1.5 py-px text-[10px] font-bold text-white shadow-sm"
+                          title="In the QA sheet — will be exported"
+                        >
+                          QA ✓
+                        </span>
+                      ) : inQa === false ? (
+                        <span
+                          className="inline-flex items-center rounded-full px-1.5 py-px text-[10px] font-medium text-gray-400 border border-dashed border-gray-300"
+                          title="Not in the QA sheet yet — left out of exports"
+                        >
+                          not QA
+                        </span>
+                      ) : null}
+                    </div>
+                  </td>
+                  <td className={cellClass}>
+                    <div className="flex items-start gap-2.5">
+                      <span
+                        className={cn("mt-0.5 inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg ring-1", tm.tint)}
+                        title={task.type}
+                      >
+                        <TypeIcon className="h-3.5 w-3.5" />
+                      </span>
+                      <div className="min-w-0">
+                        <div
                           className={cn(
-                            "w-4 h-4",
-                            isExpanded ? "text-blue-600" : "text-gray-400",
+                            "line-clamp-2 font-medium leading-snug",
+                            isOpen ? "text-blue-800" : "text-gray-900 group-hover:text-blue-700",
                           )}
-                        />
-                      </td>
-                      <td className={cn(cellClass, "font-mono text-gray-600")}>
-                        <div className="flex flex-col items-start gap-1">
-                          {task.id}
-                          {qaIds ? (
-                            qaIds.has(task.id) ? (
-                              <span
-                                className="inline-flex items-center rounded-full bg-emerald-50 px-1.5 py-0.5 font-sans text-[10px] font-semibold text-emerald-700 ring-1 ring-emerald-200"
-                                title="In the QA sheet — will be exported"
-                              >
-                                QA ✓
-                              </span>
-                            ) : (
-                              <span
-                                className="inline-flex items-center rounded-full bg-gray-50 px-1.5 py-0.5 font-sans text-[10px] text-gray-400 ring-1 ring-gray-200"
-                                title="Not in the QA sheet yet — left out of exports"
-                              >
-                                not QA
-                              </span>
-                            )
-                          ) : null}
-                        </div>
-                      </td>
-                      <td className={cellClass}>
-                        <div className="font-medium text-gray-900 line-clamp-2">
+                        >
                           {task.title}
                         </div>
-                        <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                        <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] text-gray-500">
+                          <span className={cn("font-medium", tm.chip)}>{task.type}</span>
+                          {task.priority != null && task.priority <= 2 ? (
+                            <span className={cn("rounded px-1 text-[10px] font-bold ring-1", priorityStyle(task.priority))}>P{task.priority}</span>
+                          ) : null}
+                          {/* State shown here on small screens, where its column is hidden. */}
+                          <span className={cn("inline-flex items-center gap-1", compact ? "xl:hidden" : "md:hidden")}>
+                            <span className={cn("h-1.5 w-1.5 rounded-full", tone.dot)} />
+                            {task.state}
+                          </span>
                           {task.attachmentCount > 0 ? (
-                            <span className="inline-flex items-center gap-1 text-[10px] text-gray-500">
-                              <Paperclip className="w-3 h-3" />
+                            <span className="inline-flex items-center gap-0.5" title={`${task.attachmentCount} attachment(s)`}>
+                              <Paperclip className="h-3 w-3" />
                               {task.attachmentCount}
                             </span>
                           ) : null}
-                          {task.tags.length > 0 ? (
-                            <>
-                              {task.tags.slice(0, 3).map((t) => (
-                                <span
-                                  key={t}
-                                  className="text-[10px] px-1.5 py-0.5 rounded-full border border-gray-200 bg-gray-50 text-gray-600"
-                                >
-                                  {t}
-                                </span>
-                              ))}
-                              {task.tags.length > 3 ? (
-                                <span className="text-[10px] px-1.5 py-0.5 rounded-full border border-gray-200 bg-gray-50 text-gray-500">
-                                  +{task.tags.length - 3}
-                                </span>
-                              ) : null}
-                            </>
+                          {task.tags.slice(0, 3).map((t) => (
+                            <span key={t} className="rounded-full bg-gray-100 px-1.5 py-px text-[10px] text-gray-600">
+                              {t}
+                            </span>
+                          ))}
+                          {task.tags.length > 3 ? (
+                            <span className="rounded-full bg-gray-100 px-1.5 py-px text-[10px] text-gray-500">+{task.tags.length - 3}</span>
                           ) : null}
                         </div>
-                      </td>
-                      <td className={cn(cellClass, "hidden md:table-cell text-gray-700")}>
-                        {task.type}
-                      </td>
-                      <td className={cn(cellClass, "hidden md:table-cell")}>
+                      </div>
+                    </div>
+                  </td>
+                  <td className={cn(cellClass, col.state)}>
+                    <span className={cn("inline-flex items-center gap-1.5 whitespace-nowrap rounded-full px-2 py-0.5 text-[11px] font-semibold ring-1", tone.chip)}>
+                      <span className={cn("h-1.5 w-1.5 rounded-full", tone.dot)} />
+                      {task.state}
+                    </span>
+                  </td>
+                  <td className={cn(cellClass, col.assignee)}>
+                    {task.assignedTo?.displayName ? (
+                      <div className="flex min-w-0 items-center gap-2">
                         <span
                           className={cn(
-                            "text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full border",
-                            stateChipClass(task.state),
+                            "flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-[10px] font-bold",
+                            avatarColor(task.assignedTo.displayName),
                           )}
                         >
-                          {task.state}
+                          {initials(task.assignedTo.displayName)}
                         </span>
-                      </td>
-                      <td className={cn(cellClass, "hidden lg:table-cell text-gray-700")}>
-                        {task.assignedTo?.displayName ?? (
-                          <span className="text-gray-400">Unassigned</span>
-                        )}
-                      </td>
-                      <td className={cn(cellClass, "hidden lg:table-cell text-gray-600")}>
-                        <div>{formatRelative(task.createdDate)}</div>
-                        <div className="text-[11px] text-gray-400">
-                          {formatDate(task.createdDate)}
-                        </div>
-                      </td>
-                      <td className={cn(cellClass, "hidden md:table-cell text-gray-600")}>
-                        <div>{formatRelative(task.changedDate)}</div>
-                        <div className="text-[11px] text-gray-400">
-                          {formatDate(task.changedDate)}
-                        </div>
-                      </td>
-                      <td className={cn(cellClass, "hidden lg:table-cell text-gray-700")}>
-                        {task.targetDate ? (
-                          <div className="flex flex-col">
-                            <span>{formatDate(task.targetDate)}</span>
-                            {overdueLabel(task.targetDate, task.state) ? (
-                              <span className="text-[10px] font-semibold uppercase tracking-wider text-red-600">
-                                {overdueLabel(task.targetDate, task.state)}
-                              </span>
-                            ) : null}
-                          </div>
-                        ) : (
-                          <span className="text-gray-400">—</span>
-                        )}
-                      </td>
-                      <td
-                        className={cn(
-                          cellClass,
-                          "hidden xl:table-cell text-gray-700 max-w-[14rem]",
-                        )}
-                        title={task.iterationPath ?? ""}
-                      >
-                        {task.iterationPath ? (
-                          <span className="truncate inline-block max-w-full align-middle">
-                            {iterationShort(task.iterationPath)}
+                        <span className="truncate text-xs text-gray-700">{task.assignedTo.displayName}</span>
+                      </div>
+                    ) : (
+                      <span className="text-xs text-gray-400">Unassigned</span>
+                    )}
+                  </td>
+                  <td className={cn(cellClass, col.changed)} title={formatDate(task.changedDate)}>
+                    <div className="text-xs text-gray-700">{formatRelative(task.changedDate)}</div>
+                    <div className="text-[10px] text-gray-400">{formatDate(task.changedDate)}</div>
+                  </td>
+                  <td className={cn(cellClass, col.created)}>
+                    <div className="text-xs text-gray-700">{formatRelative(task.createdDate)}</div>
+                    <div className="text-[10px] text-gray-400">{formatDate(task.createdDate)}</div>
+                  </td>
+                  <td className={cn(cellClass, col.target)}>
+                    {task.targetDate ? (
+                      <div className="flex flex-col">
+                        <span className="text-xs text-gray-700">{formatDate(task.targetDate)}</span>
+                        {due ? (
+                          <span className={cn("text-[10px] font-semibold uppercase tracking-wider", due.overdue ? "text-red-600" : "text-amber-600")}>
+                            {due.text}
                           </span>
-                        ) : (
-                          <span className="text-gray-400">—</span>
-                        )}
-                      </td>
-                    </tr>
-                  </React.Fragment>
-                )
-              })
-            )}
-          </tbody>
-        </table>
-      </div>
+                        ) : null}
+                      </div>
+                    ) : (
+                      <span className="text-gray-300">—</span>
+                    )}
+                  </td>
+                  <td className={cn(cellClass, "max-w-[10rem]", col.iteration)} title={task.iterationPath ?? ""}>
+                    {task.iterationPath ? (
+                      <span className="inline-block max-w-full truncate rounded-md bg-gray-50 px-1.5 py-0.5 align-middle text-[11px] text-gray-600 ring-1 ring-gray-100">
+                        {iterationShort(task.iterationPath)}
+                      </span>
+                    ) : (
+                      <span className="text-gray-300">—</span>
+                    )}
+                  </td>
+                  <td className={cn(cellClass, "pr-3")}>
+                    <div className="flex items-center justify-end gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
+                      <button
+                        type="button"
+                        title="Copy link to this task"
+                        aria-label={`Copy link to task ${task.id}`}
+                        onClick={async (e) => {
+                          e.stopPropagation()
+                          if (await copyText(taskDeepLink(task.id))) toast.success(`Link to #${task.id} copied`)
+                        }}
+                        className="rounded-md p-1.5 text-gray-400 hover:bg-white hover:text-gray-900 hover:shadow-sm"
+                      >
+                        <Link2 className="h-3.5 w-3.5" />
+                      </button>
+                      <a
+                        href={task.webUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        title="Open in Azure DevOps"
+                        aria-label={`Open task ${task.id} in Azure DevOps`}
+                        onClick={(e) => e.stopPropagation()}
+                        className="rounded-md p-1.5 text-gray-400 hover:bg-white hover:text-blue-700 hover:shadow-sm"
+                      >
+                        <ExternalLink className="h-3.5 w-3.5" />
+                      </a>
+                    </div>
+                  </td>
+                </tr>
+              )
+            })
+          )}
+        </tbody>
+      </table>
       {isLoading && tasks.length > 0 ? (
-        <div className="px-4 py-2 border-t border-gray-100 text-xs text-gray-500 flex items-center gap-2">
-          <Loader2 className="w-3 h-3 animate-spin" /> Refreshing…
+        <div className="flex items-center gap-2 border-t border-gray-100 px-4 py-2 text-xs text-gray-500">
+          <Loader2 className="h-3 w-3 animate-spin" /> Refreshing…
         </div>
       ) : null}
-      {/* Lazy-load sentinel + end-of-list footer. Rendered *inside* the
-          scroll container (the parent panel's `az-task-scroller` div)
-          so the IntersectionObserver watching `scrollSentinel` triggers
-          on internal scroll, not page scroll. The parent decides which
-          of these is currently active. */}
       {scrollSentinel}
       {caughtUp}
+
+      {peek ? (
+        <div
+          className={cn(
+            "pointer-events-none fixed z-40 w-[380px] rounded-xl border border-gray-200 bg-white p-3.5 shadow-xl animate-in fade-in-0 zoom-in-95 duration-150",
+            peek.above && "-translate-y-full",
+          )}
+          style={{ top: peek.top, left: Math.max(8, peek.left) }}
+        >
+          <div className="mb-1.5 flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-gray-500">
+            <MessageSquare className="h-3 w-3" />
+            Quick peek · #{peek.task.id}
+          </div>
+          <p className="line-clamp-6 whitespace-pre-wrap break-words text-xs leading-relaxed text-gray-700">{peek.task.description}</p>
+          <div className="mt-2 text-[10px] text-gray-400">Click to open details</div>
+        </div>
+      ) : null}
     </div>
   )
 }
@@ -523,29 +498,20 @@ interface SortableHeaderProps {
   className?: string
 }
 
-function SortableHeader({
-  label,
-  sortKey,
-  sort,
-  onSortChange,
-  className,
-}: SortableHeaderProps) {
+function SortableHeader({ label, sortKey, sort, onSortChange, className }: SortableHeaderProps) {
   const isActive = sort.key === sortKey
   const icon = !isActive ? (
-    <ArrowUpDown className="w-3 h-3 opacity-40" />
+    <ArrowUpDown className="h-3 w-3 opacity-0 transition-opacity group-hover/sort:opacity-50" />
   ) : sort.dir === "asc" ? (
-    <ArrowUp className="w-3 h-3" />
+    <ArrowUp className="h-3 w-3 text-blue-600" />
   ) : (
-    <ArrowDown className="w-3 h-3" />
+    <ArrowDown className="h-3 w-3 text-blue-600" />
   )
   return (
-    <th className={cn(columnHeaderClass, className)}>
+    <th className={cn(columnHeaderClass, className)} aria-sort={isActive ? (sort.dir === "asc" ? "ascending" : "descending") : undefined}>
       <button
         type="button"
-        className={cn(
-          "inline-flex items-center gap-1 hover:text-gray-900 transition-colors",
-          isActive && "text-gray-900",
-        )}
+        className={cn("group/sort inline-flex items-center gap-1 transition-colors hover:text-gray-900", isActive && "text-gray-900")}
         onClick={() =>
           onSortChange({
             key: sortKey,
