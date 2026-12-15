@@ -22,11 +22,13 @@ const MAX_BLOCK = 20_000
 /** HTML → plain text with line breaks kept (works without a DOM, e.g. in tests). */
 export function plainText(s: string): string {
   let t = s ?? ""
-  if (/<[a-z][^>]*>/i.test(t)) {
+  // Only real HTML tags — "<QA-MessageHub-Host>" in a URL is text, not a tag.
+  const TAG = /<\/?(?:div|p|br|span|li|ul|ol|table|tbody|thead|tr|td|th|b|i|u|s|strong|em|pre|code|a|h[1-6]|img|font|blockquote|hr|sup|sub)\b[^>]*>/gi
+  if (TAG.test(t)) {
     t = t
       .replace(/<br\s*\/?>/gi, "\n")
       .replace(/<\/(p|div|li|tr|h[1-6]|pre)>/gi, "\n")
-      .replace(/<[^>]+>/g, "")
+      .replace(TAG, "")
   }
   return t
     .replace(/&nbsp;/g, " ")
@@ -141,6 +143,24 @@ export function findVerbatim(sources: VerbatimSource[], key: string, value: stri
         if (name !== last && !f.includes(flat(last))) continue
         if (v && !f.includes(v)) continue
         best = snip // later sources overwrite earlier ones
+      }
+    }
+    if (best) return best
+  }
+  // "Add below json in MainAppMenuCollection:" followed by a bare { … } —
+  // the name isn't attached to the block, so find the block by its content.
+  if (/^[[{]/.test(v)) {
+    let best: string | null = null
+    for (const src of ordered) {
+      const text = plainText(src.text)
+      for (let i = 0; i < text.length; i++) {
+        if (text[i] !== "{" && text[i] !== "[") continue
+        const end = blockEnd(text, i)
+        if (end < 0) continue
+        if (flat(text.slice(i, end)) === v) {
+          best = tidy(text.slice(i, end))
+          i = end - 1
+        }
       }
     }
     if (best) return best
