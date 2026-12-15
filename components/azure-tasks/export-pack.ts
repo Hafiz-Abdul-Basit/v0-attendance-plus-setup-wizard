@@ -886,7 +886,10 @@ export function renderChecklist(a: {
       `    ${t.state || "—"} · ${t.assignedTo || "unassigned"} · changed ${dateOnly(t.changedDate)}`,
     )
     if (keys.length) {
-      out.push("    Keys:")
+      out.push("    Keys (exactly as written in the task — paste / replace as is):")
+      const sources = verbatimSources(t)
+      /** Blocks already printed for this task — several keys often share one block. */
+      const printed = new Map<string, string>()
       for (const c of keys) {
         const where = canon(c).heading
         const newer = latestTaskByKey.get(keyId(c))
@@ -898,7 +901,23 @@ export function renderChecklist(a: {
             : win !== undefined && win.trim() !== mine.trim()
               ? "   (older value — a later comment in this task changed it; skip)"
               : ""
-        out.push(`      [ ] ${c.action.toUpperCase()}  ${where} > ${c.key} = ${c.action === "remove" ? "<remove>" : c.value || "<no value>"}${superseded}`)
+        const head = `      [ ] ${c.action.toUpperCase()}  ${where} >`
+        const exact = c.action === "remove" ? null : findVerbatim(sources, c.key, c.value)
+        if (!exact) {
+          const reworded = c.action === "remove" || !c.value.trim() ? "" : "   (not word for word — check the task)"
+          out.push(`${head} ${c.key} = ${c.action === "remove" ? "<remove>" : c.value || "<no value>"}${superseded || reworded}`)
+        } else if (!exact.includes("\n")) {
+          out.push(`${head} ${exact}${superseded}`)
+        } else if (superseded) {
+          // Skipped anyway — no need to print the whole block.
+          out.push(`${head} ${c.key}${superseded}`)
+        } else if (printed.has(exact)) {
+          out.push(`${head} ${c.key}   (in the "${printed.get(exact)}" block above)`)
+        } else {
+          printed.set(exact, exact.split(/["':=\s]/).filter(Boolean)[0] ?? c.key)
+          out.push(`${head} ${c.key}   — copy as written in the task:`)
+          for (const l of exact.split("\n")) out.push(`            ${l}`)
+        }
       }
     }
     if (sql.length) {
@@ -952,6 +971,11 @@ function changeWhen(c: KeyChange, text: PackTaskText | undefined): { order: stri
   if (!hits.length) return { order: `${task}|0`, from: "description" }
   const last = hits.reduce((a, b) => (b.date > a.date ? b : a))
   return { order: `${task}|1|${last.date}`, from: `${last.attached ? "attachment" : "comment"} ${dateOnly(last.date)}` }
+}
+
+/** A task's texts for findVerbatim: description first, then comments / attached files by date. */
+function verbatimSources(t: PackTaskText): VerbatimSource[] {
+  return [{ text: t.description, date: "" }, ...t.comments.map((m) => ({ text: m.text, date: m.date || "9999" }))]
 }
 
 /** Keys set to different values (in different tasks, or within one task); the newest wins. */
@@ -1145,7 +1169,7 @@ export function renderKeyChangesTxt(changes: KeyChange[], texts: PackTaskText[],
   const textById = new Map(texts.map((t) => [t.id, t]))
   const sourcesOf = (id: number): VerbatimSource[] => {
     const t = textById.get(id)
-    return t ? [{ text: t.description, date: "" }, ...t.comments.map((m) => ({ text: m.text, date: m.date || "9999" }))] : []
+    return t ? verbatimSources(t) : []
   }
 
   ordered.forEach((g, i) => {
