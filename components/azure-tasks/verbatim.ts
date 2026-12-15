@@ -216,6 +216,30 @@ export function findSqlInTask(sources: VerbatimSource[], sql: string): { text: s
   return null
 }
 
+/** A line that starts a SQL statement which changes the database. */
+const SQL_START =
+  /^\s*(?:alter\s+(?:table|procedure|proc|view|function|trigger)\b|create\s+(?:or\s+alter\s+)?(?:unique\s+)?(?:(?:non)?clustered\s+)?(?:table|index|procedure|proc|view|function|trigger|type)\b|insert\s+into\b|update\s+[\w.\[\]]+\s+set\b|delete\s+from\b|drop\s+(?:table|index|procedure|proc|view|function|trigger)\b|exec(?:ute)?\s+sp_rename\b)/i
+
+/**
+ * Lines in the task text that start a database-changing SQL statement but
+ * appear in none of the scripts we have for that task — i.e. SQL the AI (or
+ * the pattern reader) missed. Returned exactly as written in the task.
+ */
+export function missedSqlLines(sources: VerbatimSource[], scripts: string[]): string[] {
+  const have = scripts.map((s) => s.replace(/\s+/g, "").toLowerCase()).join("\n")
+  const out: string[] = []
+  for (const src of sources) {
+    for (const line of plainText(src.text).split("\n")) {
+      if (!SQL_START.test(line)) continue
+      const key = line.replace(/\s+/g, "").toLowerCase()
+      if (key.length < 12 || have.includes(key)) continue
+      const shown = line.trim()
+      if (!out.includes(shown)) out.push(shown)
+    }
+  }
+  return out
+}
+
 /**
  * The key as written in the task, or null if it isn't there word for word.
  * For a nested key ("Azure:ServiceBus:Enabled") the whole top-level block

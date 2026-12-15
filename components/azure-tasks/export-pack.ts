@@ -26,7 +26,7 @@ import JSZip from "jszip"
 import { loadAiCache, saveAiCache } from "./ai-cache"
 import { ATTACHMENT_AUTHOR, flatten } from "@/lib/key-changes-ai"
 import { localExtract } from "./local-extract"
-import { findSqlInTask, findVerbatim, type VerbatimSource } from "./verbatim"
+import { findSqlInTask, findVerbatim, missedSqlLines, type VerbatimSource } from "./verbatim"
 import { extractWithOllama, isTeamModel, modelLabel, OLLAMA_BATCH_CHARS, OLLAMA_BATCH_MAX_TASKS } from "./ollama"
 import type { AzureWorkItem } from "./types"
 
@@ -180,14 +180,23 @@ export function htmlToText(html: string | null | undefined): string {
   return (doc.body.textContent ?? "").replace(/\n{3,}/g, "\n\n").trim()
 }
 
-function safeName(s: string, max = 80): string {
-  return (
-    s
-      .replace(/[\\/:*?"<>|\u0000-\u001f]/g, "_")
-      .replace(/\s+/g, " ")
-      .trim()
-      .slice(0, max) || "untitled"
-  )
+/**
+ * A file / folder name Windows can create: no reserved characters, and no
+ * trailing "." or space — Windows strips those, so "Report." breaks
+ * Explorer's / Expand-Archive's extract of the whole zip. Cutting a title at
+ * `max` can leave one, so trim after cutting. Reserved device names (CON,
+ * NUL, COM1 …) get a "_" suffix.
+ */
+export function safeName(s: string, max = 80): string {
+  let n = s
+    .replace(/[\\/:*?"<>|\u0000-\u001f]/g, "_")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, max)
+    .replace(/[. ]+$/, "")
+    .trim()
+  if (/^(con|prn|aux|nul|com\d|lpt\d)(\.|$)/i.test(n)) n = n.replace(/^([^.]+)/, "$1_")
+  return n || "untitled"
 }
 
 function dateOnly(iso: string | null | undefined): string {
@@ -403,6 +412,8 @@ export async function buildExportPack(
   let quotaDead = false
   let reusedFromCache = 0
   let supersededSql = 0
+  /** Every SQL script read from task text, before older object versions are dropped. */
+  const sqlSeen: SqlScript[] = []
   const localTaskIds = new Set<number>()
   if (opts.includeKeyChanges) {
     // Reuse results for tasks that have not changed since the last run.
@@ -565,6 +576,7 @@ export async function buildExportPack(
     }
     keyChanges = dedupeChanges(keyChanges)
     sqlScripts = dedupeSql(sqlScripts)
+    for (const q of sqlScripts) sqlSeen.push(q)
     const sqlBefore = sqlScripts.length
     sqlScripts = keepLatestSqlObjects(sqlScripts, texts)
     supersededSql = sqlBefore - sqlScripts.length
@@ -573,9 +585,26 @@ export async function buildExportPack(
   // One SQL file for everything: attached .sql files + SQL found in text.
   if (attachmentSql.length) sqlScripts = dedupeSql([...attachmentSql, ...sqlScripts])
 
+  // Safety net: database-changing SQL lines in a task that no script covers
+  // (the AI or pattern reader missed them). Older versions dropped in favour
+  // of a newer task's copy still count as covered.
+  const missedSql = new Map<number, string[]>()
+  if (opts.includeKeyChanges) {
+    for (const t of texts) {
+      const mine = [...sqlSeen, ...attachmentSql].filter((q) => q.taskId === t.id).map((q) => q.sql)
+      const missed = missedSqlLines(verbatimSources(t), mine)
+      if (missed.length) missedSql.set(t.id, missed)
+    }
+    if (missedSql.size) {
+      errors.push(
+        `SQL in ${missedSql.size} task(s) may not have been picked up (#${Array.from(missedSql.keys()).join(", #")}) — see "DATABASE CHANGES" in key-changes.txt and check those tasks.`,
+      )
+    }
+  }
+
   /* ---- 4. key-changes.txt + zip ---- */
   onProgress({ phase: "zip", done: 0, total: 1, message: "Building zip…" })
-  const keyChangesTxt = renderKeyChangesTxt(keyChanges, texts, opts.rangeLabel)
+  const keyChangesTxt = renderKeyChangesTxt(keyChanges, texts, opts.rangeLabel, { sql: sqlScripts, missed: missedSql })
   if (opts.includeKeyChanges) zip.file("key-changes.txt", keyChangesTxt)
   if (sqlScripts.length) zip.file("sql-scripts.sql", renderSqlFile(sqlScripts, texts))
   const conflicts = findKeyConflicts(keyChanges, texts)
@@ -593,6 +622,7 @@ export async function buildExportPack(
       includeAi: opts.includeKeyChanges,
       conflicts,
       localTaskIds: Array.from(localTaskIds),
+      missedSql,
     }),
   )
   if (errors.length) zip.file("_errors.txt", errors.join("\n"))
@@ -830,6 +860,8 @@ export function renderChecklist(a: {
   includeAi: boolean
   conflicts: KeyConflict[]
   localTaskIds: number[]
+  /** Database-changing SQL lines found in a task but in none of its scripts. */
+  missedSql?: Map<number, string[]>
 }): string {
   const ordered = [...a.texts].sort(
     (x, y) => x.changedDate.localeCompare(y.changedDate) || x.id - y.id,
@@ -887,7 +919,8 @@ export function renderChecklist(a: {
     const keys = a.keyChanges.filter((c) => c.taskId === t.id)
     const sql = a.sqlScripts.filter((q) => q.taskId === t.id)
     const files = a.attachments.filter((f) => f.taskId === t.id)
-    if (!keys.length && !sql.length && !files.length) continue
+    const missed = a.missedSql?.get(t.id) ?? []
+    if (!keys.length && !sql.length && !files.length && !missed.length) continue
     listed += 1
     out.push(
       "------------------------------------------------------------",
@@ -939,6 +972,10 @@ export function renderChecklist(a: {
         const rp = q.replaces?.length ? `   (latest — replaces ${q.replaces.map((i) => `#${i}`).join(", ")})` : ""
         out.push(`      [ ] ${q.kind}${q.name ? `  ${q.name}` : ""}${rp}`)
       }
+    }
+    if (missed.length) {
+      out.push("    ! SQL in the task that is NOT in sql-scripts.sql — open the task and run it from there:")
+      for (const l of missed) out.push(`      [ ] ${l}`)
     }
     if (files.length) {
       out.push(`    Files (${a.includeAttachments ? "in " : "folder "}${files[0].folder}/):`)
@@ -1125,8 +1162,14 @@ function formatKeyValue(raw: string): { inline: string | null; block: string[] }
  *   • if the same key was changed in several tasks only the NEWEST value is shown,
  *     with a note naming the older tasks to ignore
  */
-export function renderKeyChangesTxt(changes: KeyChange[], texts: PackTaskText[], rangeLabel?: string): string {
-  if (!changes.length) return "No key changes found.\n"
+export function renderKeyChangesTxt(
+  changes: KeyChange[],
+  texts: PackTaskText[],
+  rangeLabel?: string,
+  db?: { sql: SqlScript[]; missed: Map<number, string[]> },
+): string {
+  const dbLines = renderDatabaseSection(db, texts)
+  if (!changes.length) return dbLines.length ? ["No key changes found.", "", ...dbLines].join("\n") : "No key changes found.\n"
   const changed = new Map(texts.map((t) => [t.id, t.changedDate]))
   const conflicts = findKeyConflicts(changes, texts)
   const latest = new Map<string, KeyChange>()
@@ -1173,6 +1216,7 @@ export function renderKeyChangesTxt(changes: KeyChange[], texts: PackTaskText[],
     " WHERE TO APPLY",
   ]
   ordered.forEach((g, i) => out.push(`   ${i + 1}. ${g.head}   (${g.items.length} key${g.items.length === 1 ? "" : "s"})`))
+  if (dbLines.length) out.push(`   ${ordered.length + 1}. DATABASE CHANGES   (${db?.sql.length ?? 0} SQL script${db?.sql.length === 1 ? "" : "s"}, at the end)`)
   out.push("")
 
   const textById = new Map(texts.map((t) => [t.id, t]))
@@ -1224,7 +1268,49 @@ export function renderKeyChangesTxt(changes: KeyChange[], texts: PackTaskText[],
     }
     if (out[out.length - 1] !== "") out.push("")
   })
+  out.push(...dbLines)
   return out.join("\n")
+}
+
+/** Scripts this short are shown in full in key-changes.txt; longer ones are listed by name. */
+const DB_INLINE_LINES = 25
+
+/**
+ * "DATABASE CHANGES" — every SQL script of the pack, oldest task first.
+ * Short ones (ALTER TABLE … ADD …, INSERT INTO TDPS_SETUP …) exactly as
+ * written in the task; long ones (procedures, views) by name, full text in
+ * sql-scripts.sql. SQL lines the readers may have missed are listed too.
+ */
+function renderDatabaseSection(db: { sql: SqlScript[]; missed: Map<number, string[]> } | undefined, texts: PackTaskText[]): string[] {
+  if (!db || (!db.sql.length && !db.missed.size)) return []
+  const textById = new Map(texts.map((t) => [t.id, t]))
+  const changed = (id: number) => textById.get(id)?.changedDate ?? ""
+  const THIN = "-".repeat(72)
+  const out: string[] = [THIN, " DATABASE CHANGES   (full text of every script is also in sql-scripts.sql)", THIN]
+  const sorted = [...db.sql].sort((a, b) => changed(a.taskId).localeCompare(changed(b.taskId)) || a.taskId - b.taskId)
+  for (const q of sorted) {
+    const t = textById.get(q.taskId)
+    const body = q.source === "attachment" ? q.sql.trim() : (t ? findSqlInTask(verbatimSources(t), q.sql)?.text : null) ?? q.sql.trim()
+    const lines = body.split("\n")
+    const label = q.source === "attachment" ? `attached file ${q.name}` : `${q.kind}${q.name ? ` ${q.name}` : ""}`
+    const tag = `[SQL #${q.taskId}]`
+    if (lines.length <= DB_INLINE_LINES) {
+      out.push(`${tag}  ${label}:`)
+      for (const l of lines) out.push(l ? `    ${l}` : "")
+      out.push("")
+    } else {
+      out.push(`${tag}  ${label}   (${lines.length} lines — see sql-scripts.sql)`)
+    }
+  }
+  if (db.missed.size) {
+    out.push("", " ! CHECK THESE TASKS — SQL in the task that is in none of the scripts above (copy from the task):")
+    for (const [id, lines] of db.missed) {
+      out.push(`   #${id}:`)
+      for (const l of lines) out.push(`      ${l}`)
+    }
+  }
+  out.push("")
+  return out
 }
 
 /**
