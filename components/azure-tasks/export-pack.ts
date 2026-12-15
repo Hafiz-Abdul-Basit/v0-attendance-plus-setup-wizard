@@ -26,7 +26,7 @@ import JSZip from "jszip"
 import { loadAiCache, saveAiCache } from "./ai-cache"
 import { ATTACHMENT_AUTHOR, flatten } from "@/lib/key-changes-ai"
 import { localExtract } from "./local-extract"
-import { findVerbatim, findVerbatimSql, type VerbatimSource } from "./verbatim"
+import { findSqlInTask, findVerbatim, type VerbatimSource } from "./verbatim"
 import { extractWithOllama, isTeamModel, modelLabel, OLLAMA_BATCH_CHARS, OLLAMA_BATCH_MAX_TASKS } from "./ollama"
 import type { AzureWorkItem } from "./types"
 
@@ -734,7 +734,8 @@ export function renderSqlFile(items: SqlScript[], texts: PackTaskText[]): string
     // Attached files are already the file itself. SQL read out of the task
     // text is replaced by the task's own text, so it is exactly as written.
     const t = textById.get(q.taskId)
-    const exact = q.source === "attachment" ? q.sql.trim() : t ? findVerbatimSql(verbatimSources(t), q.sql) : null
+    const found = q.source === "attachment" ? { text: q.sql.trim(), corrected: false } : t ? findSqlInTask(verbatimSources(t), q.sql) : null
+    const exact = found?.text ?? null
     const body = exact ?? q.sql.trim()
     out.push(
       "-- ============================================================",
@@ -744,6 +745,7 @@ export function renderSqlFile(items: SqlScript[], texts: PackTaskText[]): string
         : `-- ${q.kind}${q.name ? `: ${q.name}` : ""}  (from ${q.source}, task changed ${dateOnly(changed.get(q.taskId))})`,
       ...(q.replaces?.length ? [`-- latest version — replaces older version(s) from task ${q.replaces.map((i) => `#${i}`).join(", ")}`] : []),
       ...(exact ? [] : ["-- !! NOT word for word: this script was reworded or put together by the AI — compare with the task before running"]),
+      ...(found?.corrected ? ["-- (the AI's copy had small typos — this is the task's own text)"] : []),
       "-- ============================================================",
       body,
       ...(/\bGO\s*$/i.test(body) ? [] : ["GO"]),

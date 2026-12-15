@@ -125,10 +125,45 @@ function tidy(s: string): string {
  * match character for character. Returns the task's own slice of text.
  */
 export function findVerbatimSql(sources: VerbatimSource[], sql: string): string | null {
+  return findSqlInTask(sources, sql)?.text ?? null
+}
+
+/**
+ * Smallest edit distance between `want` and some prefix of `text`, and that
+ * prefix's length. Gives up (null) as soon as the distance must exceed `max`.
+ */
+function bestPrefix(want: string, text: string, max: number): { dist: number; len: number } | null {
+  let prev = new Uint32Array(text.length + 1)
+  let cur = new Uint32Array(text.length + 1)
+  for (let j = 0; j <= text.length; j++) prev[j] = j
+  for (let i = 1; i <= want.length; i++) {
+    cur[0] = i
+    let rowMin = i
+    for (let j = 1; j <= text.length; j++) {
+      const v = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (want[i - 1] === text[j - 1] ? 0 : 1))
+      cur[j] = v
+      if (v < rowMin) rowMin = v
+    }
+    if (rowMin > max) return null
+    ;[prev, cur] = [cur, prev]
+  }
+  let best = { dist: Number.MAX_SAFE_INTEGER, len: 0 }
+  for (let j = 1; j <= text.length; j++) if (prev[j] < best.dist) best = { dist: prev[j], len: j }
+  return best
+}
+
+/**
+ * Like findVerbatimSql, and also says whether the model's copy had small
+ * slips (a typo such as "AFF" for "ADD", a dropped character). In that case
+ * the task's own text is still returned — never the model's — with
+ * `corrected: true`. Larger differences return null.
+ */
+export function findSqlInTask(sources: VerbatimSource[], sql: string): { text: string; corrected: boolean } | null {
   const want = sql.replace(/\s+/g, "").replace(/(;|go)+$/i, "").toLowerCase()
   if (want.length < 6) return null
   const ordered = [...sources].sort((a, b) => (a.date || "").localeCompare(b.date || ""))
-  let best: string | null = null
+  let exact: string | null = null
+  let near: { text: string; dist: number } | null = null
   for (const src of ordered) {
     const text = plainText(src.text)
     // Non-whitespace characters and where each one sits in the original.
@@ -139,21 +174,46 @@ export function findVerbatimSql(sources: VerbatimSource[], sql: string): string 
       squeezed += text[i].toLowerCase()
       pos.push(i)
     }
+    const slice = (from: number, to: number) => {
+      let end = pos[to - 1] + 1
+      // Keep the ";" / GO that closes the statement in the task, if it's right there.
+      const tail = text.slice(end).match(/^[ \t]*;?(?:\s*\n[ \t]*GO\b)?/i)
+      if (tail) end += tail[0].length
+      return text
+        .slice(pos[from], end)
+        .split("\n")
+        .map((l) => l.replace(/\s+$/, ""))
+        .filter((l, i, all) => l !== "" || (i > 0 && all[i - 1] !== "")) // collapse blank-line runs (HTML doubles them)
+        .join("\n")
+        .trim()
+    }
     const at = squeezed.indexOf(want)
-    if (at < 0) continue
-    let end = pos[at + want.length - 1] + 1
-    // Keep the ";" / GO that closes the statement in the task, if it's right there.
-    const tail = text.slice(end).match(/^[ \t]*;?(?:\s*\n[ \t]*GO\b)?/i)
-    if (tail) end += tail[0].length
-    best = text
-      .slice(pos[at], end)
-      .split("\n")
-      .map((l) => l.replace(/\s+$/, ""))
-      .filter((l, i, all) => l !== "" || (i > 0 && all[i - 1] !== "")) // collapse blank-line runs (HTML doubles them)
-      .join("\n")
-      .trim()
+    if (at >= 0) {
+      exact = slice(at, at + want.length) // later sources overwrite earlier ones
+      continue
+    }
+    if (exact || want.length > 12_000) continue
+    // Near match: a few characters different anywhere. Candidate starts come
+    // from a short anchor at the start, or one at the end (the typo can sit in
+    // either); the end of the match is then found by alignment.
+    const A = Math.min(12, Math.floor(want.length / 4))
+    const allowed = Math.max(2, Math.floor(want.length * 0.03))
+    const starts = new Set<number>()
+    for (let s = squeezed.indexOf(want.slice(0, A)); s >= 0 && starts.size < 50; s = squeezed.indexOf(want.slice(0, A), s + 1)) starts.add(s)
+    const tailKey = want.slice(-A)
+    for (let e = squeezed.indexOf(tailKey); e >= 0 && starts.size < 100; e = squeezed.indexOf(tailKey, e + 1)) {
+      const s = e + A - want.length
+      for (let k = -allowed; k <= allowed; k += Math.max(1, allowed)) if (s + k >= 0) starts.add(s + k)
+    }
+    for (const s of starts) {
+      const window = squeezed.slice(s, s + want.length + allowed)
+      const m = bestPrefix(want, window, allowed)
+      if (m && m.dist <= allowed && (!near || m.dist < near.dist)) near = { text: slice(s, s + m.len), dist: m.dist }
+    }
   }
-  return best
+  if (exact) return { text: exact, corrected: false }
+  if (near) return { text: near.text, corrected: near.dist > 0 }
+  return null
 }
 
 /**
