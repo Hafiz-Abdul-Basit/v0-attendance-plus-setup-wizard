@@ -8,7 +8,6 @@
  *   - Click a row (or Enter on the keyboard-active row) to open the detail
  *     panel; the panel owns j / k navigation and tells us which row is
  *     "active" so it gets a focus ring and is scrolled into view.
- *   - Hover a row for a moment → quick peek card with the description.
  *   - Hover actions: copy link, open in Azure DevOps.
  *
  * Sort is client-side; the panel uses `sortAzureTasks` too so prev / next
@@ -16,7 +15,7 @@
  */
 
 import * as React from "react"
-import { ArrowDown, ArrowUp, ArrowUpDown, ExternalLink, Inbox, Link2, Loader2, MessageSquare, Paperclip } from "lucide-react"
+import { ArrowDown, ArrowUp, ArrowUpDown, ExternalLink, Inbox, Link2, Loader2, Paperclip } from "lucide-react"
 import { toast } from "sonner"
 
 import { cn } from "@/lib/utils"
@@ -143,13 +142,6 @@ function valueFor(item: AzureWorkItem, key: AzureTaskSortKey): unknown {
   }
 }
 
-interface PeekState {
-  task: AzureWorkItem
-  top: number
-  left: number
-  above: boolean
-}
-
 export function AzureTaskTable({
   tasks,
   isLoading,
@@ -188,27 +180,6 @@ export function AzureTaskTable({
     row?.scrollIntoView({ block: "nearest" })
   }, [activeTaskId])
 
-  // Quick peek on hover.
-  const [peek, setPeek] = React.useState<PeekState | null>(null)
-  const peekTimer = React.useRef<ReturnType<typeof setTimeout> | null>(null)
-  const clearPeek = React.useCallback(() => {
-    if (peekTimer.current) clearTimeout(peekTimer.current)
-    peekTimer.current = null
-    setPeek(null)
-  }, [])
-  React.useEffect(() => clearPeek, [clearPeek])
-  const startPeek = (task: AzureWorkItem, el: HTMLElement) => {
-    if (peekTimer.current) clearTimeout(peekTimer.current)
-    peekTimer.current = setTimeout(() => {
-      if (!el.isConnected) return
-      const r = el.getBoundingClientRect()
-      const titleCell = el.children[1] as HTMLElement | undefined
-      const left = (titleCell?.getBoundingClientRect().left ?? r.left) + 36
-      const above = r.bottom + 220 > window.innerHeight
-      setPeek({ task, top: above ? r.top - 4 : r.bottom - 4, left: Math.min(left, window.innerWidth - 400), above })
-    }, 650)
-  }
-
   if (isError) {
     return (
       <div className={cn("bg-white p-6 text-sm text-red-700", !bare && "rounded-2xl border border-red-200 shadow-sm")}>
@@ -229,7 +200,7 @@ export function AzureTaskTable({
 
   return (
     <div className={cn("bg-white", !bare && "overflow-hidden rounded-2xl border border-gray-200 shadow-sm")}>
-      <table className="w-full border-separate border-spacing-0 text-[15px]" onMouseLeave={clearPeek}>
+      <table className="w-full border-separate border-spacing-0 text-[15px]">
         <thead className="sticky top-0 z-10">
           <tr className="bg-gray-50/95 backdrop-blur supports-[backdrop-filter]:bg-gray-50/80 [&>th]:border-b [&>th]:border-gray-200">
             {header("ID", "id", "w-[92px] pl-4")}
@@ -300,15 +271,8 @@ export function AzureTaskTable({
                         ? "bg-slate-50 [&>td:first-child]:shadow-[inset_3px_0_0_0_rgb(148,163,184)]"
                         : "hover:bg-slate-50/80",
                   )}
-                  onClick={() => {
-                    clearPeek()
-                    onRowToggle(task)
-                  }}
-                  onMouseEnter={(e) => {
-                    onRowHover?.(task)
-                    if (!isOpen && task.description) startPeek(task, e.currentTarget)
-                    else clearPeek()
-                  }}
+                  onClick={() => onRowToggle(task)}
+                  onMouseEnter={() => onRowHover?.(task)}
                 >
                   <td className={cn(cellClass, "pl-4")}>
                     <div className="flex flex-col items-start gap-1">
@@ -469,23 +433,6 @@ export function AzureTaskTable({
       ) : null}
       {scrollSentinel}
       {caughtUp}
-
-      {peek ? (
-        <div
-          className={cn(
-            "pointer-events-none fixed z-40 w-[380px] rounded-xl border border-gray-200 bg-white p-3.5 shadow-xl animate-in fade-in-0 zoom-in-95 duration-150",
-            peek.above && "-translate-y-full",
-          )}
-          style={{ top: peek.top, left: Math.max(8, peek.left) }}
-        >
-          <div className="mb-1.5 flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-gray-500">
-            <MessageSquare className="h-3 w-3" />
-            Quick peek · #{peek.task.id}
-          </div>
-          <p className="line-clamp-6 whitespace-pre-wrap break-words text-[13px] leading-relaxed text-gray-700">{peek.task.description}</p>
-          <div className="mt-2 text-[11px] text-gray-400">Click to open details</div>
-        </div>
-      ) : null}
     </div>
   )
 }
