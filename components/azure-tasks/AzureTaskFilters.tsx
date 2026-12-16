@@ -39,6 +39,8 @@ import { endOfDayIso, localDateKey, startOfDayIso } from "./AzureTaskQuickRanges
 export interface AzureTaskExtraFilters {
   /** "with" = only tasks that have attachments, "without" = none. */
   attachments?: "with" | "without";
+  /** "yes" = only tasks in the QA sheet (exported), "no" = not in it yet. */
+  qa?: "yes" | "no";
 }
 
 interface AzureTaskFiltersProps {
@@ -58,6 +60,8 @@ interface AzureTaskFiltersProps {
    * Optional; without it, we just render the option labels.
    */
   items?: AzureWorkItem[];
+  /** Task IDs in the QA sheet; enables the "QA" filter when known. */
+  qaIds?: ReadonlySet<number>;
   /** Server-side counts per state (whole filtered set) for the Status dropdown hints. */
   stateCounts?: Record<string, number>;
   /** Extra className for the outer wrapper. */
@@ -91,6 +95,7 @@ export function AzureTaskFilters({
   onReset,
   options,
   items,
+  qaIds,
   stateCounts,
   className,
 }: AzureTaskFiltersProps) {
@@ -102,8 +107,18 @@ export function AzureTaskFilters({
       value.type ||
       value.onlyMine ||
       value.stale ||
-      extra.attachments,
+      extra.attachments ||
+      extra.qa,
   );
+
+  const qaOptions = React.useMemo<FilterPopoverSelectOption[]>(() => {
+    const yes = items && qaIds ? items.filter((i) => qaIds.has(i.id)).length : undefined;
+    const no = items && yes !== undefined ? items.length - yes : undefined;
+    return [
+      { value: "yes", label: "QA verified (in sheet)", hint: yes !== undefined ? `${yes}` : undefined },
+      { value: "no", label: "Not QA verified", hint: no !== undefined ? `${no}` : undefined },
+    ];
+  }, [items, qaIds]);
 
   const attachmentOptions = React.useMemo<FilterPopoverSelectOption[]>(() => {
     const withCount = items ? items.filter((i) => i.attachmentCount > 0).length : undefined;
@@ -217,6 +232,21 @@ export function AzureTaskFilters({
           </div>
         ) : null}
 
+        {/* QA sheet (client-side) */}
+        {onExtraChange && qaIds ? (
+          <div className="min-w-[200px] flex-1">
+            <FilterPopoverSelect
+              label="QA"
+              value={extra.qa}
+              options={qaOptions}
+              placeholder="All tasks"
+              onChange={(v) =>
+                onExtraChange({ ...extra, qa: v === "yes" || v === "no" ? v : undefined })
+              }
+            />
+          </div>
+        ) : null}
+
         {/* Active-filter pills (visible when set) */}
         <ActiveFilterPills
           value={value}
@@ -305,6 +335,12 @@ function ActiveFilterPills({
     pills.push({
       label: `Attachments · ${extra.attachments === "with" ? "with" : "without"}`,
       onClear: () => onExtraChange({ ...extra, attachments: undefined }),
+    })
+  }
+  if (extra.qa && onExtraChange) {
+    pills.push({
+      label: extra.qa === "yes" ? "QA verified" : "Not QA verified",
+      onClear: () => onExtraChange({ ...extra, qa: undefined }),
     })
   }
   if (pills.length === 0) return null

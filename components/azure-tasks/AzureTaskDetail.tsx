@@ -708,6 +708,81 @@ function AttachmentsTab({ task }: { task: AzureWorkItem }) {
   const images = attachments.filter((a) => fileKind(a.name) === "image")
   const others = attachments.filter((a) => fileKind(a.name) !== "image")
   const urlFor = (id: string) => `/api/azure-tasks/${task.id}/attachments/${id}`
+  const [selected, setSelected] = React.useState<Set<string>>(() => new Set())
+  const [zipping, setZipping] = React.useState<{ done: number; total: number } | null>(null)
+  // A different task → start with nothing selected.
+  React.useEffect(() => setSelected(new Set()), [task.id])
+  const allSelected = attachments.length > 0 && selected.size === attachments.length
+  const toggle = (id: string) =>
+    setSelected((prev) => {
+      const next = new Set(prev)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
+  const toggleAll = () => setSelected(allSelected ? new Set() : new Set(attachments.map((a) => a.id)))
+
+  /** One file → plain download; several → one zip built in the browser. */
+  const downloadSelected = async () => {
+    const picks = attachments.filter((a) => selected.has(a.id))
+    if (picks.length === 0 || zipping) return
+    const saveBlob = (blob: Blob, name: string) => {
+      const href = URL.createObjectURL(blob)
+      const link = document.createElement("a")
+      link.href = href
+      link.download = name
+      document.body.appendChild(link)
+      link.click()
+      link.remove()
+      setTimeout(() => URL.revokeObjectURL(href), 10_000)
+    }
+    if (picks.length === 1) {
+      const link = document.createElement("a")
+      link.href = `${urlFor(picks[0].id)}?download=1`
+      link.download = picks[0].name
+      document.body.appendChild(link)
+      link.click()
+      link.remove()
+      return
+    }
+    setZipping({ done: 0, total: picks.length })
+    try {
+      const { default: JSZip } = await import("jszip")
+      const zip = new JSZip()
+      const used = new Set<string>()
+      const failed: string[] = []
+      let done = 0
+      await Promise.all(
+        picks.map(async (a) => {
+          try {
+            const res = await fetch(`${urlFor(a.id)}?download=1`)
+            if (!res.ok) throw new Error(String(res.status))
+            const data = await res.arrayBuffer()
+            // Same file name twice → "name (2).ext".
+            const base = a.name.replace(/[\\/:*?"<>|]/g, "_")
+            let name = base
+            for (let n = 2; used.has(name.toLowerCase()); n++) name = base.replace(/(\.[^.]*)?$/, ` (${n})$1`)
+            used.add(name.toLowerCase())
+            zip.file(name, data)
+          } catch {
+            failed.push(a.name)
+          } finally {
+            done += 1
+            setZipping({ done, total: picks.length })
+          }
+        }),
+      )
+      if (failed.length === picks.length) throw new Error("no file could be downloaded")
+      const blob = await zip.generateAsync({ type: "blob" })
+      saveBlob(blob, `#${task.id} - files.zip`)
+      if (failed.length) toast.warning(`${failed.length} file${failed.length === 1 ? "" : "s"} could not be downloaded: ${failed.join(", ")}`)
+      else toast.success(`Downloaded ${picks.length} files as a zip`)
+    } catch (e) {
+      toast.error(`Download failed: ${e instanceof Error ? e.message : String(e)}`)
+    } finally {
+      setZipping(null)
+    }
+  }
 
   if (attachments.length === 0) {
     if (task.relationsUnavailable && (task.attachmentCount ?? 0) > 0) {
@@ -742,12 +817,57 @@ function AttachmentsTab({ task }: { task: AzureWorkItem }) {
 
   return (
     <div className="space-y-5">
+      <div className="sticky top-0 z-10 -mx-1 flex items-center gap-3 rounded-xl border border-gray-200 bg-white/95 px-3 py-2 shadow-sm backdrop-blur">
+        <label className="flex cursor-pointer select-none items-center gap-2 text-sm font-medium text-gray-700">
+          <input
+            type="checkbox"
+            checked={allSelected}
+            ref={(el) => {
+              if (el) el.indeterminate = selected.size > 0 && !allSelected
+            }}
+            onChange={toggleAll}
+            className="h-4 w-4 rounded border-gray-300 accent-blue-600"
+            aria-label="Select all files"
+          />
+          Select all
+          <span className="text-xs font-normal text-gray-500">
+            {selected.size > 0 ? `${selected.size} of ${attachments.length} selected` : `${attachments.length} file${attachments.length === 1 ? "" : "s"}`}
+          </span>
+        </label>
+        <button
+          type="button"
+          onClick={downloadSelected}
+          disabled={selected.size === 0 || zipping != null}
+          className="ml-auto inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3 py-1.5 text-sm font-semibold text-white shadow-sm transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:bg-gray-200 disabled:text-gray-500 disabled:shadow-none"
+        >
+          {zipping ? <Loader2 className="h-4 w-4 animate-spin" /> : <Download className="h-4 w-4" />}
+          {zipping
+            ? `Zipping ${zipping.done}/${zipping.total}…`
+            : selected.size > 1
+              ? `Download ${selected.size} as zip`
+              : "Download selected"}
+        </button>
+      </div>
+
       {images.length > 0 ? (
         <div>
           <SectionLabel icon={ImageIcon}>Images ({images.length})</SectionLabel>
           <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3">
             {images.map((a, i) => (
-              <div key={a.id} className="group relative overflow-hidden rounded-xl border border-gray-200 bg-gray-50">
+              <div
+                key={a.id}
+                className={cn(
+                  "group relative overflow-hidden rounded-xl border bg-gray-50",
+                  selected.has(a.id) ? "border-blue-500 ring-2 ring-blue-200" : "border-gray-200",
+                )}
+              >
+                <input
+                  type="checkbox"
+                  checked={selected.has(a.id)}
+                  onChange={() => toggle(a.id)}
+                  aria-label={`Select ${a.name}`}
+                  className="absolute left-2 top-2 z-10 h-4 w-4 rounded border-gray-300 accent-blue-600 shadow"
+                />
                 <button type="button" onClick={() => setLightbox(i)} className="block aspect-[4/3] w-full" title={`Preview ${a.name}`}>
                   {/* eslint-disable-next-line @next/next/no-img-element */}
                   <img
@@ -795,8 +915,18 @@ function AttachmentsTab({ task }: { task: AzureWorkItem }) {
               return (
                 <li
                   key={a.id}
-                  className="group flex items-center gap-3 rounded-xl border border-gray-200 bg-white px-3 py-2.5 transition-all hover:border-blue-300 hover:shadow-sm"
+                  className={cn(
+                    "group flex items-center gap-3 rounded-xl border px-3 py-2.5 transition-all hover:border-blue-300 hover:shadow-sm",
+                    selected.has(a.id) ? "border-blue-400 bg-blue-50/50" : "border-gray-200 bg-white",
+                  )}
                 >
+                  <input
+                    type="checkbox"
+                    checked={selected.has(a.id)}
+                    onChange={() => toggle(a.id)}
+                    aria-label={`Select ${a.name}`}
+                    className="h-4 w-4 shrink-0 rounded border-gray-300 accent-blue-600"
+                  />
                   <div className={cn("flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-[9px] font-bold", tone)}>{ext}</div>
                   <div className="min-w-0 flex-1">
                     <div className="truncate text-sm font-medium text-gray-900">{a.name}</div>

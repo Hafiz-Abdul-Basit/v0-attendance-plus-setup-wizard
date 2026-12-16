@@ -197,10 +197,12 @@ const extraBinding = {
     const out: Partial<AzureTaskExtraFilters> = {}
     const att = params.get("att")
     if (att === "with" || att === "without") out.attachments = att
+    const qa = params.get("qa")
+    if (qa === "yes" || qa === "no") out.qa = qa
     return out
   },
   toUrl(value: AzureTaskExtraFilters): Record<string, string | undefined> {
-    return { att: value.attachments }
+    return { att: value.attachments, qa: value.qa }
   },
 }
 
@@ -424,16 +426,26 @@ function AzureTasksPanelInner() {
   }, [debouncedQuery, swr.tasks.length])
 
 
-  // ---- Client-side filter: attachments ----
+  // QA sheet IDs, for the "QA ✓" badge on each row (same list exports use).
+  const qaSheet = useQaSheet(status === "authenticated")
+  const qaIds = React.useMemo(
+    () => (qaSheet.sheet ? new Set(qaSheet.sheet.taskIds) : undefined),
+    [qaSheet.sheet],
+  )
+
+  // ---- Client-side filters: attachments, QA sheet ----
   const visibleTasks = React.useMemo(() => {
-    if (!extra.attachments) return swr.tasks
+    const qaFilter = qaIds ? extra.qa : undefined
+    if (!extra.attachments && !qaFilter) return swr.tasks
     return swr.tasks.filter((t) => {
       if (extra.attachments === "with" && !(t.attachmentCount > 0)) return false
       if (extra.attachments === "without" && t.attachmentCount > 0) return false
+      if (qaFilter === "yes" && !qaIds!.has(t.id)) return false
+      if (qaFilter === "no" && qaIds!.has(t.id)) return false
       return true
     })
-  }, [swr.tasks, extra.attachments])
-  const clientFilterActive = Boolean(extra.attachments)
+  }, [swr.tasks, extra.attachments, extra.qa, qaIds])
+  const clientFilterActive = Boolean(extra.attachments || (qaIds && extra.qa))
   // Same order as the table, so j / k and prev / next follow the screen.
   const orderedTasks = React.useMemo(
     () => sortAzureTasks(visibleTasks, sort.key, sort.dir),
@@ -519,12 +531,6 @@ function AzureTasksPanelInner() {
   // Client the pack is for (an Azure DevOps agent). The choice lives in the
   // export store so the island's picker and the header picker stay in sync.
   const azureClients = useAzureClients(status === "authenticated")
-  // QA sheet IDs, for the "QA ✓" badge on each row (same list exports use).
-  const qaSheet = useQaSheet(status === "authenticated")
-  const qaIds = React.useMemo(
-    () => (qaSheet.sheet ? new Set(qaSheet.sheet.taskIds) : undefined),
-    [qaSheet.sheet],
-  )
   const selectedClientInfo = azureClients.clients.find((c) => c.name === selectedClient)
   const clientsWarning =
     azureClients.error ??
@@ -814,6 +820,7 @@ function AzureTasksPanelInner() {
             onReset={handleReset}
             options={filterOptions}
             items={swr.tasks}
+            qaIds={qaIds}
             stateCounts={swr.summary?.byState}
             className="!rounded-xl"
           />

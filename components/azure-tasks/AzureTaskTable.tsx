@@ -97,9 +97,9 @@ interface AzureTaskTableProps {
 }
 
 const columnHeaderClass =
-  "px-3 py-2.5 text-left text-[11px] font-semibold text-gray-500 uppercase tracking-wider select-none whitespace-nowrap"
+  "px-3 py-2.5 text-left text-xs font-semibold text-gray-500 uppercase tracking-wider select-none whitespace-nowrap"
 
-const cellClass = "px-3 py-2.5 text-sm text-gray-900 align-middle"
+const cellClass = "px-3 py-3 text-[15px] text-gray-900 align-middle"
 
 export function sortAzureTasks(items: AzureWorkItem[], key: AzureTaskSortKey, dir: SortDir): AzureWorkItem[] {
   const sorted = [...items]
@@ -229,7 +229,7 @@ export function AzureTaskTable({
 
   return (
     <div className={cn("bg-white", !bare && "overflow-hidden rounded-2xl border border-gray-200 shadow-sm")}>
-      <table className="w-full border-separate border-spacing-0 text-sm" onMouseLeave={clearPeek}>
+      <table className="w-full border-separate border-spacing-0 text-[15px]" onMouseLeave={clearPeek}>
         <thead className="sticky top-0 z-10">
           <tr className="bg-gray-50/95 backdrop-blur supports-[backdrop-filter]:bg-gray-50/80 [&>th]:border-b [&>th]:border-gray-200">
             {header("ID", "id", "w-[92px] pl-4")}
@@ -274,7 +274,7 @@ export function AzureTaskTable({
                     <Inbox className="h-7 w-7 text-gray-300" />
                   </div>
                   <div className="font-medium text-gray-700">No work items match these filters</div>
-                  <div className="text-xs text-gray-500">Try clearing filters or widening the date range.</div>
+                  <div className="text-[13px] text-gray-500">Try clearing filters or widening the date range.</div>
                 </div>
               </td>
             </tr>
@@ -312,17 +312,17 @@ export function AzureTaskTable({
                 >
                   <td className={cn(cellClass, "pl-4")}>
                     <div className="flex flex-col items-start gap-1">
-                      <span className="font-mono text-xs font-semibold text-gray-600">#{task.id}</span>
+                      <span className="font-mono text-[13px] font-semibold text-gray-600">#{task.id}</span>
                       {inQa === true ? (
                         <span
-                          className="inline-flex items-center gap-0.5 rounded-full bg-emerald-500 px-1.5 py-px text-[10px] font-bold text-white shadow-sm"
+                          className="inline-flex items-center gap-0.5 rounded-full bg-emerald-500 px-1.5 py-px text-[11px] font-bold text-white shadow-sm"
                           title="In the QA sheet — will be exported"
                         >
                           QA ✓
                         </span>
                       ) : inQa === false ? (
                         <span
-                          className="inline-flex items-center rounded-full px-1.5 py-px text-[10px] font-medium text-gray-400 border border-dashed border-gray-300"
+                          className="inline-flex items-center rounded-full px-1.5 py-px text-[11px] font-medium text-gray-400 border border-dashed border-gray-300"
                           title="Not in the QA sheet yet — left out of exports"
                         >
                           not QA
@@ -347,10 +347,10 @@ export function AzureTaskTable({
                         >
                           {task.title}
                         </div>
-                        <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] text-gray-500">
+                        <div className="mt-1 flex flex-wrap items-center gap-1.5 text-xs text-gray-500">
                           <span className={cn("font-medium", tm.chip)}>{task.type}</span>
                           {task.priority != null && task.priority <= 2 ? (
-                            <span className={cn("rounded px-1 text-[10px] font-bold ring-1", priorityStyle(task.priority))}>P{task.priority}</span>
+                            <span className={cn("rounded px-1 text-[11px] font-bold ring-1", priorityStyle(task.priority))}>P{task.priority}</span>
                           ) : null}
                           {/* State shown here on small screens, where its column is hidden. */}
                           <span className={cn("inline-flex items-center gap-1", compact ? "xl:hidden" : "md:hidden")}>
@@ -364,19 +364,19 @@ export function AzureTaskTable({
                             </span>
                           ) : null}
                           {task.tags.slice(0, 3).map((t) => (
-                            <span key={t} className="rounded-full bg-gray-100 px-1.5 py-px text-[10px] text-gray-600">
+                            <span key={t} className="rounded-full bg-gray-100 px-1.5 py-px text-[11px] text-gray-600">
                               {t}
                             </span>
                           ))}
                           {task.tags.length > 3 ? (
-                            <span className="rounded-full bg-gray-100 px-1.5 py-px text-[10px] text-gray-500">+{task.tags.length - 3}</span>
+                            <span className="rounded-full bg-gray-100 px-1.5 py-px text-[11px] text-gray-500">+{task.tags.length - 3}</span>
                           ) : null}
                         </div>
                       </div>
                     </div>
                   </td>
                   <td className={cn(cellClass, col.state)}>
-                    <span className={cn("inline-flex items-center gap-1.5 whitespace-nowrap rounded-full px-2 py-0.5 text-[11px] font-semibold ring-1", tone.chip)}>
+                    <span className={cn("inline-flex items-center gap-1.5 whitespace-nowrap rounded-full px-2 py-0.5 text-xs font-semibold ring-1", tone.chip)}>
                       <span className={cn("h-1.5 w-1.5 rounded-full", tone.dot)} />
                       {task.state}
                     </span>
@@ -386,32 +386,32 @@ export function AzureTaskTable({
                       <div className="flex min-w-0 items-center gap-2">
                         <span
                           className={cn(
-                            "flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-[10px] font-bold",
+                            "flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-[11px] font-bold",
                             avatarColor(task.assignedTo.displayName),
                           )}
                         >
                           {initials(task.assignedTo.displayName)}
                         </span>
-                        <span className="truncate text-xs text-gray-700">{task.assignedTo.displayName}</span>
+                        <span className="truncate text-[13px] text-gray-700">{task.assignedTo.displayName}</span>
                       </div>
                     ) : (
-                      <span className="text-xs text-gray-400">Unassigned</span>
+                      <span className="text-[13px] text-gray-400">Unassigned</span>
                     )}
                   </td>
                   <td className={cn(cellClass, col.changed)} title={formatDate(task.changedDate)}>
-                    <div className="text-xs text-gray-700">{formatRelative(task.changedDate)}</div>
-                    <div className="text-[10px] text-gray-400">{formatDate(task.changedDate)}</div>
+                    <div className="text-[13px] text-gray-700">{formatRelative(task.changedDate)}</div>
+                    <div className="text-[11px] text-gray-400">{formatDate(task.changedDate)}</div>
                   </td>
                   <td className={cn(cellClass, col.created)}>
-                    <div className="text-xs text-gray-700">{formatRelative(task.createdDate)}</div>
-                    <div className="text-[10px] text-gray-400">{formatDate(task.createdDate)}</div>
+                    <div className="text-[13px] text-gray-700">{formatRelative(task.createdDate)}</div>
+                    <div className="text-[11px] text-gray-400">{formatDate(task.createdDate)}</div>
                   </td>
                   <td className={cn(cellClass, col.target)}>
                     {task.targetDate ? (
                       <div className="flex flex-col">
-                        <span className="text-xs text-gray-700">{formatDate(task.targetDate)}</span>
+                        <span className="text-[13px] text-gray-700">{formatDate(task.targetDate)}</span>
                         {due ? (
-                          <span className={cn("text-[10px] font-semibold uppercase tracking-wider", due.overdue ? "text-red-600" : "text-amber-600")}>
+                          <span className={cn("text-[11px] font-semibold uppercase tracking-wider", due.overdue ? "text-red-600" : "text-amber-600")}>
                             {due.text}
                           </span>
                         ) : null}
@@ -422,7 +422,7 @@ export function AzureTaskTable({
                   </td>
                   <td className={cn(cellClass, "max-w-[10rem]", col.iteration)} title={task.iterationPath ?? ""}>
                     {task.iterationPath ? (
-                      <span className="inline-block max-w-full truncate rounded-md bg-gray-50 px-1.5 py-0.5 align-middle text-[11px] text-gray-600 ring-1 ring-gray-100">
+                      <span className="inline-block max-w-full truncate rounded-md bg-gray-50 px-1.5 py-0.5 align-middle text-xs text-gray-600 ring-1 ring-gray-100">
                         {iterationShort(task.iterationPath)}
                       </span>
                     ) : (
@@ -463,7 +463,7 @@ export function AzureTaskTable({
         </tbody>
       </table>
       {isLoading && tasks.length > 0 ? (
-        <div className="flex items-center gap-2 border-t border-gray-100 px-4 py-2 text-xs text-gray-500">
+        <div className="flex items-center gap-2 border-t border-gray-100 px-4 py-2 text-[13px] text-gray-500">
           <Loader2 className="h-3 w-3 animate-spin" /> Refreshing…
         </div>
       ) : null}
@@ -478,12 +478,12 @@ export function AzureTaskTable({
           )}
           style={{ top: peek.top, left: Math.max(8, peek.left) }}
         >
-          <div className="mb-1.5 flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-gray-500">
+          <div className="mb-1.5 flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-gray-500">
             <MessageSquare className="h-3 w-3" />
             Quick peek · #{peek.task.id}
           </div>
-          <p className="line-clamp-6 whitespace-pre-wrap break-words text-xs leading-relaxed text-gray-700">{peek.task.description}</p>
-          <div className="mt-2 text-[10px] text-gray-400">Click to open details</div>
+          <p className="line-clamp-6 whitespace-pre-wrap break-words text-[13px] leading-relaxed text-gray-700">{peek.task.description}</p>
+          <div className="mt-2 text-[11px] text-gray-400">Click to open details</div>
         </div>
       ) : null}
     </div>

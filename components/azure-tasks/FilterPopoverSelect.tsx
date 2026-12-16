@@ -19,6 +19,7 @@
  */
 
 import * as React from "react"
+import { createPortal } from "react-dom"
 import { Check, ChevronDown, Search, X } from "lucide-react"
 
 import { cn } from "@/lib/utils"
@@ -64,6 +65,27 @@ export function FilterPopoverSelect({
   const triggerRef = React.useRef<HTMLButtonElement | null>(null)
   const popoverRef = React.useRef<HTMLDivElement | null>(null)
   const inputRef = React.useRef<HTMLInputElement | null>(null)
+  // The list is portalled to <body> with fixed coordinates so no parent
+  // stacking context / overflow (the results card, sticky table header)
+  // can paint over it.
+  const [pos, setPos] = React.useState<{ top: number; left: number; minWidth: number } | null>(null)
+  React.useLayoutEffect(() => {
+    if (!open) return
+    const place = () => {
+      const r = triggerRef.current?.getBoundingClientRect()
+      if (!r) return
+      const width = Math.max(240, r.width)
+      const left = Math.max(8, Math.min(r.left, window.innerWidth - Math.min(width, 320) - 8))
+      setPos({ top: r.bottom + 8, left, minWidth: width })
+    }
+    place()
+    window.addEventListener("resize", place)
+    window.addEventListener("scroll", place, true)
+    return () => {
+      window.removeEventListener("resize", place)
+      window.removeEventListener("scroll", place, true)
+    }
+  }, [open])
 
   const selected = React.useMemo(
     () => options.find((o) => o.value === value) ?? null,
@@ -204,13 +226,14 @@ export function FilterPopoverSelect({
         />
       </button>
 
-      {open ? (
+      {open && pos && typeof document !== "undefined" ? createPortal(
         <div
           ref={popoverRef}
           role="listbox"
           aria-label={popoverTitle ?? label}
+          style={{ top: pos.top, left: pos.left, minWidth: pos.minWidth }}
           className={cn(
-            "absolute z-50 mt-2 min-w-[240px] w-max max-w-[320px] left-0",
+            "fixed z-[100] w-max max-w-[320px]",
             "rounded-xl bg-white border border-gray-200 shadow-xl shadow-gray-900/5",
             "p-2",
           )}
@@ -298,7 +321,8 @@ export function FilterPopoverSelect({
               })
             )}
           </div>
-        </div>
+        </div>,
+        document.body,
       ) : null}
     </div>
   )
