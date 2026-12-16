@@ -5,6 +5,8 @@ import type { ReactElement } from "react";
 import { useState, useEffect } from "react";
 import { toast } from "sonner";
 import { useSession } from "next-auth/react";
+import { DocumentsLibrary } from "@/components/documents/DocumentsLibrary";
+import { FolderOpen as FolderOpenIcon } from "lucide-react";
 import {
   Code2,
   Database,
@@ -768,11 +770,45 @@ export function SnippetsContent({
     }
   }, []);
 
+  // Snippets ↔ Documents switch at the top of the screen (remembered).
+  const [library, setLibrary] = useState<"snippets" | "documents">("snippets");
+  useEffect(() => {
+    try {
+      if (localStorage.getItem("snippets-library") === "documents") setLibrary("documents");
+    } catch {
+      /* ignore */
+    }
+  }, []);
+  const changeLibrary = (v: "snippets" | "documents") => {
+    setLibrary(v);
+    try {
+      localStorage.setItem("snippets-library", v);
+    } catch {
+      /* ignore */
+    }
+  };
+
   /** ------------------------------------------------------------
    *  Render
    *  ------------------------------------------------------------ */
+  const librarySwitch = (
+    <LibrarySwitch
+      value={library}
+      onChange={changeLibrary}
+      snippetCount={snippetsData.length}
+    />
+  );
+  if (library === "documents") {
+    return (
+      <div>
+        {librarySwitch}
+        <DocumentsLibrary />
+      </div>
+    );
+  }
   return (
     <div>
+      {librarySwitch}
       {/* Top Search Bar */}
       <div className="mb-8 bg-gradient-to-br from-purple-50 via-indigo-50 to-blue-50 border-2 border-purple-200 rounded-2xl p-6 shadow-lg">
         <div className="flex items-center gap-4 mb-6">
@@ -1485,6 +1521,53 @@ export function SnippetsContent({
           }}
         />
       )}
+    </div>
+  );
+}
+
+
+/** Segmented switch between the snippet gallery and the documents library. */
+function LibrarySwitch({
+  value,
+  onChange,
+  snippetCount,
+}: {
+  value: "snippets" | "documents";
+  onChange: (v: "snippets" | "documents") => void;
+  snippetCount: number;
+}) {
+  const tabs = [
+    { id: "snippets" as const, label: "Snippets", icon: Code2, hint: snippetCount ? String(snippetCount) : "" },
+    { id: "documents" as const, label: "Documents", icon: FolderOpenIcon, hint: "" },
+  ];
+  return (
+    <div className="mb-5 flex items-center justify-between gap-3">
+      <div role="tablist" aria-label="Library" className="inline-flex rounded-2xl border-2 border-purple-200 bg-white p-1 shadow-sm">
+        {tabs.map((t) => {
+          const active = value === t.id;
+          const Icon = t.icon;
+          return (
+            <button
+              key={t.id}
+              type="button"
+              role="tab"
+              aria-selected={active}
+              onClick={() => onChange(t.id)}
+              className={`inline-flex items-center gap-2 rounded-xl px-4 py-2 text-sm font-semibold transition-all ${
+                active
+                  ? "bg-gradient-to-r from-purple-600 to-indigo-600 text-white shadow-md"
+                  : "text-gray-600 hover:bg-purple-50 hover:text-purple-700"
+              }`}
+            >
+              <Icon className="h-4 w-4" />
+              {t.label}
+              {t.hint ? (
+                <span className={`rounded-full px-1.5 text-xs ${active ? "bg-white/20" : "bg-purple-100 text-purple-700"}`}>{t.hint}</span>
+              ) : null}
+            </button>
+          );
+        })}
+      </div>
     </div>
   );
 }
