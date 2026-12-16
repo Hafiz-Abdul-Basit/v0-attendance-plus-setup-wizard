@@ -302,9 +302,9 @@ export function DocumentsLibrary({ onBack }: { onBack?: () => void } = {}) {
       />
 
       {/* Header card — same look as the snippets search card */}
-      <div className="mb-6 rounded-2xl border-2 border-purple-200 bg-gradient-to-br from-purple-50 via-indigo-50 to-blue-50 p-6 shadow-lg">
-        <div className="mb-5 flex flex-wrap items-center gap-4">
-          <div className="flex h-12 w-12 items-center justify-center rounded-xl bg-gradient-to-r from-purple-600 via-indigo-600 to-blue-600 text-white shadow-lg">
+      <div className="mb-4 rounded-2xl border-2 border-purple-200 bg-gradient-to-br from-purple-50 via-indigo-50 to-blue-50 px-5 py-4 shadow-lg">
+        <div className="mb-3 flex flex-wrap items-center gap-4">
+          <div className="flex h-11 w-11 items-center justify-center rounded-xl bg-gradient-to-r from-purple-600 via-indigo-600 to-blue-600 text-white shadow-lg">
             <FolderOpen className="h-6 w-6" />
           </div>
           <div className="min-w-[220px] flex-1">
@@ -338,45 +338,49 @@ export function DocumentsLibrary({ onBack }: { onBack?: () => void } = {}) {
           </div>
         </div>
 
-        {/* Drop zone */}
-        <button
-          type="button"
-          onClick={() => fileInput.current?.click()}
-          disabled={setupPending}
-          className="group flex w-full flex-col items-center justify-center gap-2 rounded-xl border-2 border-dashed border-purple-300 bg-white/70 px-6 py-7 text-center transition hover:border-purple-500 hover:bg-white disabled:cursor-not-allowed disabled:opacity-60"
-        >
-          <div className="flex h-12 w-12 items-center justify-center rounded-full bg-purple-100 text-purple-600 transition group-hover:scale-110">
-            <UploadCloud className="h-6 w-6" />
+        {/* Drop zone — one slim row, folder picker on the right */}
+        <div className="flex flex-wrap items-center gap-3 rounded-xl border-2 border-dashed border-purple-300 bg-white/70 px-4 py-2.5 transition hover:border-purple-500">
+          <button
+            type="button"
+            onClick={() => fileInput.current?.click()}
+            disabled={setupPending}
+            className="group flex min-w-[260px] flex-1 items-center gap-3 text-left disabled:cursor-not-allowed disabled:opacity-60"
+          >
+            <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-purple-100 text-purple-600 transition group-hover:scale-110">
+              <UploadCloud className="h-5 w-5" />
+            </span>
+            <span className="min-w-0">
+              <span className="block text-sm font-semibold text-gray-800">
+                Drag &amp; drop files here, or <span className="text-purple-700 underline decoration-purple-300 underline-offset-2">browse</span>
+              </span>
+              <span className="block truncate text-xs text-gray-500">
+                Word, PDF, Excel, PowerPoint, images, text · up to {formatBytes(MAX_DOCUMENT_BYTES)} each · several at once
+              </span>
+            </span>
+          </button>
+          <div className="flex items-center gap-2 text-sm">
+            <span className="whitespace-nowrap text-gray-600">Folder:</span>
+            {folder ? (
+              <span className="rounded-lg bg-purple-600 px-2.5 py-1 text-xs font-medium text-white">{folder}</span>
+            ) : (
+              <>
+                <Input
+                  value={uploadFolder}
+                  onChange={(e) => setUploadFolder(e.target.value)}
+                  list="doc-folders"
+                  placeholder={DEFAULT_FOLDER}
+                  title="Pick a folder, or type a new name to create one"
+                  className="h-8 w-48 bg-white text-sm"
+                  aria-label="Upload into folder"
+                />
+                <datalist id="doc-folders">
+                  {folders.map(([f]) => (
+                    <option key={f} value={f} />
+                  ))}
+                </datalist>
+              </>
+            )}
           </div>
-          <div className="text-sm font-semibold text-gray-800">
-            Drag &amp; drop files here, or <span className="text-purple-700 underline decoration-purple-300 underline-offset-2">browse</span>
-          </div>
-          <div className="text-xs text-gray-500">
-            .docx .pdf .xlsx .pptx .csv .txt .md images and more · up to {formatBytes(MAX_DOCUMENT_BYTES)} each · several at once
-          </div>
-        </button>
-        <div className="mt-3 flex flex-wrap items-center gap-2 text-sm">
-          <span className="text-gray-600">Upload into folder:</span>
-          {folder ? (
-            <span className="rounded-lg bg-purple-600 px-2.5 py-1 text-xs font-medium text-white">{folder} (open folder)</span>
-          ) : (
-            <>
-              <Input
-                value={uploadFolder}
-                onChange={(e) => setUploadFolder(e.target.value)}
-                list="doc-folders"
-                placeholder={DEFAULT_FOLDER}
-                className="h-8 w-56 bg-white/80 text-sm"
-                aria-label="Upload into folder"
-              />
-              <datalist id="doc-folders">
-                {folders.map(([f]) => (
-                  <option key={f} value={f} />
-                ))}
-              </datalist>
-              <span className="text-xs text-gray-500">type a new name to create a folder</span>
-            </>
-          )}
         </div>
 
         {/* Upload queue */}
@@ -439,7 +443,7 @@ export function DocumentsLibrary({ onBack }: { onBack?: () => void } = {}) {
       ) : null}
 
       {/* Toolbar: search, type chips, folders, view */}
-      <div className="mb-5 space-y-3">
+      <div className="mb-4 space-y-3">
         <div className="flex flex-wrap items-center gap-3">
           <div className="relative min-w-[240px] flex-1">
             <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-purple-500" />
