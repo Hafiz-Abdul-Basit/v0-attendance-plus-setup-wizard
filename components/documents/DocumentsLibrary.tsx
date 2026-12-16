@@ -15,6 +15,7 @@ import { useSession } from "next-auth/react"
 import {
   AlertTriangle,
   CheckCircle2,
+  Code2,
   Download,
   Eye,
   FolderOpen,
@@ -106,7 +107,7 @@ function putWithProgress(url: string, file: File, onProgress: (pct: number) => v
   })
 }
 
-export function DocumentsLibrary() {
+export function DocumentsLibrary({ onBack }: { onBack?: () => void } = {}) {
   const { data: session } = useSession()
   const isSignedIn = Boolean(session?.user)
   const { data, error, isLoading, mutate } = useSWR<ListResponse>(isSignedIn ? "/api/documents" : null, fetcher, {
@@ -314,6 +315,17 @@ export function DocumentsLibrary() {
             <Stat value={docs.length} label="Documents" tone="text-purple-600 border-purple-200" loading={isLoading} />
             <Stat value={folders.length} label="Folders" tone="text-indigo-600 border-indigo-200" loading={isLoading} />
             <Stat value={formatBytes(totalBytes)} label="Stored" tone="text-blue-600 border-blue-200" loading={isLoading} />
+            {onBack ? (
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={onBack}
+                className="gap-2 border-purple-300 bg-white/70 text-purple-700 shadow-sm backdrop-blur-sm hover:bg-purple-100"
+              >
+                <Code2 className="h-4 w-4" />
+                Snippets
+              </Button>
+            ) : null}
             <Button
               size="sm"
               onClick={() => fileInput.current?.click()}
