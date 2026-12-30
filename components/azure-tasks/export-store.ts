@@ -388,6 +388,7 @@ export async function start(job: ExportJob) {
       includeAttachments: state.includeAttachments,
       includeKeyChanges: true,
       rangeLabel: job.rangeLabel,
+      since: job.query.from,
       client: job.client,
       qa,
       signal: ctrl.signal,

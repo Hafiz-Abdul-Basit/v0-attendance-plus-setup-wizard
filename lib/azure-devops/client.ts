@@ -291,6 +291,23 @@ export class AzureDevOpsClient {
     return this.request<AzureCommentsResponse>(commentPath, {}, "7.1-preview.4")
   }
 
+  /** The work item as it was at `asOf` (ISO instant), relations included. */
+  async getWorkItemAsOf(id: number, asOf: string): Promise<unknown> {
+    const params = new URLSearchParams({ asOf, $expand: "relations" })
+    return this.request<unknown>(
+      `${this.projectPath}/_apis/wit/workitems/${encodeURIComponent(String(id))}?${params.toString()}`,
+    )
+  }
+
+  /** Every saved version of one comment (oldest text included). */
+  async getCommentVersions(id: number, commentId: number): Promise<unknown> {
+    return this.request<unknown>(
+      `${this.projectPath}/_apis/wit/workItems/${encodeURIComponent(String(id))}/comments/${encodeURIComponent(String(commentId))}/versions`,
+      {},
+      "7.1-preview.4",
+    )
+  }
+
   /**
    * Stream the bytes of a work-item attachment from Azure DevOps. The
    * URL is the one we previously extracted from the work item's

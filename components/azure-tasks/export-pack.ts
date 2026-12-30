@@ -27,6 +27,15 @@ import { loadAiCache, saveAiCache } from "./ai-cache"
 import { ATTACHMENT_AUTHOR, flatten } from "@/lib/key-changes-ai"
 import { localExtract } from "./local-extract"
 import { findSqlInTask, findVerbatim, missedSqlLines, type VerbatimSource } from "./verbatim"
+import {
+  buildRevision,
+  describeKeyChange,
+  keyWasThere,
+  otherTextChanges,
+  sqlWasThere,
+  type TaskBaseline,
+  type TaskRevision,
+} from "./revisions"
 import { extractWithOllama, isTeamModel, modelLabel, OLLAMA_BATCH_CHARS, OLLAMA_BATCH_MAX_TASKS } from "./ollama"
 import type { AzureWorkItem } from "./types"
 
@@ -44,6 +53,8 @@ const COMMENTS_URL = (id: number, page: number) =>
 /** Single attachment download (same URL the row expansion uses). */
 const ATTACHMENT_URL = (taskId: number, attId: string | number) =>
   `/api/azure-tasks/${taskId}/attachments/${attId}`
+/** The task as it was at a given moment (for "revised since the last build"). */
+const BASELINE_URL = (id: number, at: string) => `/api/azure-tasks/${id}/baseline?at=${encodeURIComponent(at)}`
 /** Gemini extraction route (new, see app/api/azure-tasks/key-changes). */
 const KEY_CHANGES_URL = "/api/azure-tasks/key-changes"
 
@@ -101,7 +112,16 @@ export interface PackTaskText {
   changedDate: string
   createdDate: string
   description: string
-  comments: Array<{ author: string; date: string; text: string }>
+  comments: Array<{ id?: number; author: string; date: string; text: string }>
+}
+
+/** Tasks that existed before the last build and were changed after it. */
+export interface PackRevisions {
+  /** Cutoff date as shown to the user, e.g. "2026-11-01". */
+  since: string
+  byTask: Map<number, TaskRevision>
+  /** Older tasks whose history couldn't be read — listed in full, as if new. */
+  unknown: number[]
 }
 
 export interface PackProgress {
@@ -128,6 +148,8 @@ export interface PackOptions {
   includeAttachments: boolean
   includeKeyChanges: boolean
   rangeLabel: string
+  /** Start of the range (ISO) = the last build; older tasks are listed as "revised". */
+  since?: string
   /** Client (Azure DevOps agent) the pack is for — shown in the checklist and file name. */
   client?: string
   /** QA filter result, written into the checklist and returned on the result. */
@@ -291,6 +313,7 @@ export async function buildExportPack(
         createdDate: src.createdDate ?? "",
         description: src.description ?? "",
         comments: comments.map((c: any) => ({
+          id: typeof c?.id === "number" ? c.id : undefined,
           author: c?.createdBy?.displayName ?? "Unknown",
           date: c?.createdDate ?? "",
           text: c?.text ?? "",
@@ -308,12 +331,38 @@ export async function buildExportPack(
   )
   texts.sort((a, b) => b.changedDate.localeCompare(a.changedDate))
 
+  /* ---- 1b. how older tasks looked at the last build ---- */
+  const sinceMs = opts.since ? Date.parse(opts.since) : Number.NaN
+  const revisions: PackRevisions = { since: opts.rangeLabel.split("_to_")[0], byTask: new Map(), unknown: [] }
+  const baselines = new Map<number, TaskBaseline>()
+  /** Comments as read from Azure, before attached text files are added to them. */
+  const ownComments = new Map(texts.map((t) => [t.id, [...t.comments]]))
+  const olderTasks = Number.isNaN(sinceMs) ? [] : texts.filter((t) => t.createdDate && Date.parse(t.createdDate) < sinceMs)
+  let historyDone = 0
+  await pool(
+    olderTasks,
+    async (t) => {
+      try {
+        baselines.set(t.id, (await getJson(BASELINE_URL(t.id, new Date(sinceMs).toISOString()), signal)) as TaskBaseline)
+      } catch (e) {
+        if ((e as Error).name === "AbortError") throw e
+        revisions.unknown.push(t.id)
+        errors.push(`#${t.id} history: ${(e as Error).message} — couldn't tell what changed since ${revisions.since}, so everything in it is listed as new.`)
+      }
+      historyDone += 1
+      onProgress({ phase: "details", done: historyDone, total: olderTasks.length, message: "Checking what was revised since the last build…" })
+    },
+    signal,
+  )
+
   /* ---- 2. attachments ---- */
   let attachmentsDownloaded = 0
   /** Contents of attached *.sql files — merged into sql-scripts.sql so ALL SQL is in one place. */
   const attachmentSql: SqlScript[] = []
   const titleById = new Map(texts.map((t) => [t.id, t.title]))
   const textById = new Map(texts.map((t) => [t.id, t]))
+  /** Text of the attached files that were read, by "task|file id". */
+  const fileText = new Map<string, string>()
 
   /**
    * Read what an attachment says: *.sql goes straight into sql-scripts.sql;
@@ -329,6 +378,7 @@ export async function buildExportPack(
       }
       const text = decodeText(buf).trim()
       if (text) {
+        fileText.set(`${job.taskId}|${job.id}`, text)
         attachmentSql.push({
           taskId: job.taskId,
           taskTitle: titleById.get(job.taskId) ?? "",
@@ -347,6 +397,7 @@ export async function buildExportPack(
     if (/\.txt$/i.test(job.name) && buf.byteLength <= 3_000_000) {
       const txt = decodeText(buf).trim()
       if (looksLikeSqlScript(txt)) {
+        fileText.set(`${job.taskId}|${job.id}`, txt)
         attachmentSql.push({
           taskId: job.taskId,
           taskTitle: titleById.get(job.taskId) ?? "",
@@ -364,6 +415,7 @@ export async function buildExportPack(
     }
     const text = decodeText(buf).trim()
     const task = textById.get(job.taskId)
+    if (text) fileText.set(`${job.taskId}|${job.id}`, text)
     if (text && task) task.comments.push({ author: `${ATTACHMENT_AUTHOR}${job.name}`, date: "", text })
   }
 
@@ -403,6 +455,23 @@ export async function buildExportPack(
         onProgress({ phase: "attachments", done, total: jobsToFetch.length, message: label })
       },
       signal,
+    )
+  }
+
+  for (const [id, base] of baselines) {
+    revisions.byTask.set(
+      id,
+      buildRevision(
+        {
+          id,
+          description: textById.get(id)?.description ?? "",
+          comments: ownComments.get(id) ?? [],
+          files: attachmentJobs
+            .filter((j) => j.taskId === id)
+            .map((j) => ({ id: j.id, name: j.name, text: fileText.get(`${id}|${j.id}`) })),
+        },
+        base,
+      ),
     )
   }
 
@@ -574,11 +643,11 @@ export async function buildExportPack(
         `${localTaskIds.size} task(s) were read by local pattern matching, not Gemini (#${Array.from(localTaskIds).slice(0, 20).join(", #")}${localTaskIds.size > 20 ? ", …" : ""}). Please double-check key-changes.txt and sql-scripts.sql for them.`,
       )
     }
-    keyChanges = dedupeChanges(keyChanges)
+    keyChanges = dropOldVersions(dedupeChanges(keyChanges), texts, revisions)
     sqlScripts = dedupeSql(sqlScripts)
     for (const q of sqlScripts) sqlSeen.push(q)
     const sqlBefore = sqlScripts.length
-    sqlScripts = keepLatestSqlObjects(sqlScripts, texts)
+    sqlScripts = keepLatestSqlObjects(sqlScripts, texts, revisions)
     supersededSql = sqlBefore - sqlScripts.length
   }
 
@@ -604,9 +673,9 @@ export async function buildExportPack(
 
   /* ---- 4. key-changes.txt + zip ---- */
   onProgress({ phase: "zip", done: 0, total: 1, message: "Building zip…" })
-  const keyChangesTxt = renderKeyChangesTxt(keyChanges, texts, opts.rangeLabel, { sql: sqlScripts, missed: missedSql })
+  const keyChangesTxt = renderKeyChangesTxt(keyChanges, texts, opts.rangeLabel, { sql: sqlScripts, missed: missedSql }, revisions)
   if (opts.includeKeyChanges) zip.file("key-changes.txt", keyChangesTxt)
-  if (sqlScripts.length) zip.file("sql-scripts.sql", renderSqlFile(sqlScripts, texts))
+  if (sqlScripts.length) zip.file("sql-scripts.sql", renderSqlFile(sqlScripts, texts, revisions))
   const conflicts = findKeyConflicts(keyChanges, texts)
   zip.file(
     "deployment-checklist.txt",
@@ -623,6 +692,7 @@ export async function buildExportPack(
       conflicts,
       localTaskIds: Array.from(localTaskIds),
       missedSql,
+      revisions,
     }),
   )
   if (errors.length) zip.file("_errors.txt", errors.join("\n"))
@@ -753,7 +823,7 @@ function dedupeSql(list: SqlScript[]): SqlScript[] {
  * Oldest task first, so the file can be run top-to-bottom the way the
  * changes were made. Each block is headed by a SQL comment naming the task.
  */
-export function renderSqlFile(items: SqlScript[], texts: PackTaskText[]): string {
+export function renderSqlFile(items: SqlScript[], texts: PackTaskText[], revisions?: PackRevisions): string {
   const changed = new Map(texts.map((t) => [t.id, t.changedDate]))
   const sorted = [...items].sort((a, b) =>
     (changed.get(a.taskId) ?? "").localeCompare(changed.get(b.taskId) ?? "") || a.taskId - b.taskId,
@@ -773,6 +843,7 @@ export function renderSqlFile(items: SqlScript[], texts: PackTaskText[]): string
       q.source === "attachment"
         ? `-- attached file: ${q.name}  (task changed ${dateOnly(changed.get(q.taskId))})`
         : `-- ${q.kind}${q.name ? `: ${q.name}` : ""}  (from ${found?.from ?? q.source}, task changed ${dateOnly(changed.get(q.taskId))})`,
+      ...(isOldSql(q, t, revisions) ? [`-- OLD: already in this task before ${revisions!.since} — skip it if your last build ran it`] : []),
       ...(q.replaces?.length ? [`-- latest version — replaces older version(s) from task ${q.replaces.map((i) => `#${i}`).join(", ")}`] : []),
       ...(exact ? [] : ["-- !! NOT word for word: this script was reworded or put together by the AI — compare with the task before running"]),
       ...(found?.corrected ? ["-- (the AI's copy had small typos — this is the task's own text)"] : []),
@@ -862,6 +933,7 @@ export function renderChecklist(a: {
   localTaskIds: number[]
   /** Database-changing SQL lines found in a task but in none of its scripts. */
   missedSql?: Map<number, string[]>
+  revisions?: PackRevisions
 }): string {
   const ordered = [...a.texts].sort(
     (x, y) => x.changedDate.localeCompare(y.changedDate) || x.id - y.id,
@@ -927,11 +999,15 @@ export function renderChecklist(a: {
       `[ ] #${t.id}  ${t.title.replace(/\s+/g, " ")}`,
       `    ${t.state || "—"} · ${t.assignedTo || "unassigned"} · changed ${dateOnly(t.changedDate)}`,
     )
+    const rev = a.revisions?.byTask.get(t.id)
+    const OLD = "(OLD) "
+    if (rev) out.push(`    REVISED since ${a.revisions!.since} — lines marked (OLD) were there before; skip them if your last build has this task`)
+    if (a.revisions?.unknown.includes(t.id)) out.push(`    ! Created before ${a.revisions.since}, history not readable — check in the task what changed since`)
     if (keys.length) {
       out.push("    Keys (exactly as written in the task — paste / replace as is):")
       const sources = verbatimSources(t)
       /** Blocks already printed for this task — several keys often share one block. */
-      const printed = new Map<string, string>()
+      const printed = new Set<string>()
       for (const c of keys) {
         const where = canon(c).heading
         const newer = latestTaskByKey.get(keyId(c))
@@ -943,7 +1019,7 @@ export function renderChecklist(a: {
             : win !== undefined && win.trim() !== mine.trim()
               ? "   (older value — a later comment in this task changed it; skip)"
               : ""
-        const head = `      [ ] ${c.action.toUpperCase()}  ${where} >`
+        const head = `      [ ] ${isOldKey(c, t, a.revisions) ? OLD : ""}${c.action.toUpperCase()}  ${where} >`
         const exact = c.action === "remove" ? null : findVerbatim(sources, c.key, c.value)
         if (!exact) {
           const reworded = c.action === "remove" || !c.value.trim() ? "" : "   (not word for word — check the task)"
@@ -953,11 +1029,10 @@ export function renderChecklist(a: {
         } else if (superseded) {
           // Skipped anyway — no need to print the whole block.
           out.push(`${head} ${c.key}${superseded}`)
-        } else if (printed.has(exact)) {
-          out.push(`${head} ${c.key}   (in the "${printed.get(exact)}" block above)`)
-        } else {
-          printed.set(exact, exact.split(/["':=\s]/).filter(Boolean)[0] ?? c.key)
-          out.push(`${head} ${c.key}   — copy as written in the task:`)
+        } else if (!printed.has(exact)) {
+          // Several keys often share one block — it is printed once.
+          printed.add(exact)
+          out.push(`${head}`)
           for (const l of exact.split("\n")) out.push(`            ${l}`)
         }
       }
@@ -965,13 +1040,14 @@ export function renderChecklist(a: {
     if (sql.length) {
       out.push("    SQL (full text in sql-scripts.sql):")
       for (const q of sql) {
+        const box = `      [ ] ${isOldSql(q, t, a.revisions) ? OLD : ""}`
         if (q.source === "attachment") {
-          out.push(`      [ ] attached file  ${q.name}`)
+          out.push(`${box}attached file  ${q.name}`)
           continue
         }
         const rp = q.replaces?.length ? `   (latest — replaces ${q.replaces.map((i) => `#${i}`).join(", ")})` : ""
         const from = findSqlInTask(verbatimSources(t), q.sql)?.from
-        out.push(`      [ ] ${q.kind}${q.name ? `  ${q.name}` : ""}${from ? `   (from ${from})` : ""}${rp}`)
+        out.push(`${box}${q.kind}${q.name ? `  ${q.name}` : ""}${from ? `   (from ${from})` : ""}${rp}`)
       }
     }
     if (missed.length) {
@@ -980,7 +1056,7 @@ export function renderChecklist(a: {
     }
     if (files.length) {
       out.push(`    Files (${a.includeAttachments ? "in " : "folder "}${files[0].folder}/):`)
-      for (const f of files) out.push(`      [ ] ${f.name}${/\.sql$/i.test(f.name) ? "   (also merged into sql-scripts.sql)" : ""}`)
+      for (const f of files) out.push(`      [ ] ${rev && !rev.newFiles.includes(f.name) ? OLD : ""}${f.name}${/\.sql$/i.test(f.name) ? "   (also merged into sql-scripts.sql)" : ""}`)
     }
     out.push("")
   }
@@ -1074,9 +1150,14 @@ function winningValue(cf: KeyConflict | undefined): string | undefined {
  * kept (older task ids are noted on it). Tables and ad-hoc scripts are
  * cumulative and are never dropped.
  */
-function keepLatestSqlObjects(list: SqlScript[], texts: PackTaskText[]): SqlScript[] {
+function keepLatestSqlObjects(list: SqlScript[], texts: PackTaskText[], revisions?: PackRevisions): SqlScript[] {
   const REPLACEABLE = new Set<SqlKind>(["stored_procedure", "function", "view", "trigger"])
-  const changed = new Map(texts.map((t) => [t.id, t.changedDate]))
+  const textById = new Map(texts.map((t) => [t.id, t]))
+  // An older task that was merely touched (status, comment) must not beat
+  // SQL that was really written after the last build.
+  const when = new Map(
+    list.map((q) => [q, `${isOldSql(q, textById.get(q.taskId), revisions) ? 0 : 1}|${textById.get(q.taskId)?.changedDate ?? ""}`]),
+  )
   const norm = (n: string) => n.toLowerCase().replace(/[\[\]"`]/g, "").replace(/^dbo\./, "").trim()
   const newest = new Map<string, SqlScript>()
   const older = new Map<string, number[]>()
@@ -1086,8 +1167,8 @@ function keepLatestSqlObjects(list: SqlScript[], texts: PackTaskText[]): SqlScri
     const cur = newest.get(k)
     const isNewer =
       !cur ||
-      (changed.get(q.taskId) ?? "") > (changed.get(cur.taskId) ?? "") ||
-      ((changed.get(q.taskId) ?? "") === (changed.get(cur.taskId) ?? "") && q.taskId > cur.taskId)
+      when.get(q)! > when.get(cur)! ||
+      (when.get(q) === when.get(cur) && q.taskId > cur.taskId)
     if (isNewer) {
       if (cur) older.set(k, [...(older.get(k) ?? []), cur.taskId])
       newest.set(k, q)
@@ -1105,6 +1186,38 @@ function keepLatestSqlObjects(list: SqlScript[], texts: PackTaskText[]): SqlScri
       const ids = Array.from(new Set(older.get(`${q.kind}|${norm(q.name)}`) ?? [])).filter((i) => i !== q.taskId)
       return ids.length ? { ...q, replaces: ids } : q
     })
+}
+
+/** The script as the task wrote it (attached files are already the file itself). */
+function sqlBody(q: SqlScript, t: PackTaskText | undefined): string {
+  return (q.source === "attachment" || !t ? null : findSqlInTask(verbatimSources(t), q.sql)?.text) ?? q.sql.trim()
+}
+
+/** SQL of a revised task that was already there before the last build. */
+function isOldSql(q: SqlScript, t: PackTaskText | undefined, revisions?: PackRevisions): boolean {
+  const rev = revisions?.byTask.get(q.taskId)
+  return rev ? sqlWasThere(rev, sqlBody(q, t)) : false
+}
+
+/** Key of a revised task that was already there, unchanged, before the last build. */
+function isOldKey(c: KeyChange, t: PackTaskText | undefined, revisions?: PackRevisions): boolean {
+  const rev = revisions?.byTask.get(c.taskId)
+  if (!rev) return false
+  const exact = c.action === "remove" || !t ? null : findVerbatim(verbatimSources(t), c.key, c.value)
+  return keyWasThere(rev, c.key, c.action === "remove" ? "" : c.value, exact)
+}
+
+/**
+ * When a key was set both before and after the last build, only the later
+ * one counts — whichever task was touched last (a status change bumps the
+ * task's date but not the age of its keys).
+ */
+function dropOldVersions(changes: KeyChange[], texts: PackTaskText[], revisions: PackRevisions): KeyChange[] {
+  if (!revisions.byTask.size) return changes
+  const textById = new Map(texts.map((t) => [t.id, t]))
+  const old = new Set(changes.filter((c) => isOldKey(c, textById.get(c.taskId), revisions)))
+  const fresh = new Set(changes.filter((c) => !old.has(c)).map(keyId))
+  return changes.filter((c) => !old.has(c) || !fresh.has(keyId(c)))
 }
 
 function dedupeChanges(list: KeyChange[]): KeyChange[] {
@@ -1162,123 +1275,191 @@ function formatKeyValue(raw: string): { inline: string | null; block: string[] }
 }
 
 /**
- * key-changes.txt — made to be read top to bottom in Notepad:
- *   • a short header and a "where to apply" index
- *   • one section per place (MongoDB › Setup Configuration, appsettings.json — Message Hub …)
- *   • one entry per key:  [ADD #1367]  Name = value
- *     long JSON values are laid out one item per line
- *   • if the same key was changed in several tasks only the NEWEST value is shown,
- *     with a note naming the older tasks to ignore
+ * key-changes.txt — short, made to be read top to bottom in Notepad:
+ *   PART 1  keys of new tasks, by place (MongoDB › Setup Configuration …)
+ *   PART 2  revised tasks: ONLY what changed since the last build
+ *   PART 3  their older keys, for a build that never had those tasks
+ *   DATABASE CHANGES
+ * Every key / block is printed once; if several tasks set the same key only
+ * the NEWEST value is shown.
  */
 export function renderKeyChangesTxt(
   changes: KeyChange[],
   texts: PackTaskText[],
   rangeLabel?: string,
   db?: { sql: SqlScript[]; missed: Map<number, string[]> },
+  revisions?: PackRevisions,
 ): string {
-  const dbLines = renderDatabaseSection(db, texts)
-  if (!changes.length) return dbLines.length ? ["No key changes found.", "", ...dbLines].join("\n") : "No key changes found.\n"
-  const changed = new Map(texts.map((t) => [t.id, t.changedDate]))
-  const conflicts = findKeyConflicts(changes, texts)
+  const textById = new Map(texts.map((t) => [t.id, t]))
+  const revised = texts.filter((t) => revisions?.byTask.has(t.id)).sort((a, b) => a.id - b.id)
+  const dbLines = renderDatabaseSection(db, texts, revisions)
+
   const latest = new Map<string, KeyChange>()
   for (const c of changes) {
-    const k = canon(c).id
-    const prev = latest.get(k)
-    if (!prev || (changed.get(c.taskId) ?? "") > (changed.get(prev.taskId) ?? "")) latest.set(k, c)
+    const prev = latest.get(keyId(c))
+    if (!prev || (textById.get(c.taskId)?.changedDate ?? "") > (textById.get(prev.taskId)?.changedDate ?? "")) latest.set(keyId(c), c)
   }
   const olderByKey = new Map<string, number[]>()
-  for (const cf of conflicts) {
+  for (const cf of findKeyConflicts(changes, texts)) {
     // Within the newest task, a later comment's value wins over the description's.
     const win = winningValue(cf)
     const pick = changes.find(
-      (c) => canon(c).id === cf.id && c.taskId === cf.latestTaskId && (c.action === "remove" ? "<remove>" : c.value) === win,
+      (c) => keyId(c) === cf.id && c.taskId === cf.latestTaskId && (c.action === "remove" ? "<remove>" : c.value) === win,
     )
     if (pick) latest.set(cf.id, pick)
     olderByKey.set(cf.id, [...new Set(cf.versions.filter((v) => v.taskId !== cf.latestTaskId).map((v) => v.taskId))])
   }
 
-  const groups = new Map<string, { head: string; items: Array<{ id: string; c: KeyChange }> }>()
-  for (const [id, c] of latest) {
-    const head = canon(c).heading
-    const g = groups.get(head.toLowerCase()) ?? { head, items: [] }
-    g.items.push({ id, c })
-    groups.set(head.toLowerCase(), g)
+  const exactOf = (c: KeyChange) => {
+    const t = textById.get(c.taskId)
+    return t && c.action !== "remove" ? findVerbatim(verbatimSources(t), c.key, c.value) : null
   }
-  const ordered = Array.from(groups.values()).sort((a, b) => a.head.localeCompare(b.head))
+
+  /** The keys of one place; keys that share a block give ONE entry. */
+  const renderEntries = (items: KeyChange[], explain: boolean): string[] => {
+    const entries = new Map<string, { c: KeyChange; exact: string | null; actions: Set<string>; older: Set<number> }>()
+    for (const c of [...items].sort((a, b) => a.key.localeCompare(b.key))) {
+      const exact = exactOf(c)
+      const id = `${c.taskId}|${exact ?? `${c.key}|${c.value}`}`
+      const e = entries.get(id) ?? { c, exact, actions: new Set<string>(), older: new Set<number>() }
+      e.actions.add(c.action === "other" ? "SET" : c.action.toUpperCase())
+      for (const n of olderByKey.get(keyId(c)) ?? []) e.older.add(n)
+      entries.set(id, e)
+    }
+    const out: string[] = []
+    for (const { c, exact, actions, older } of entries.values()) {
+      const tag = `[${[...actions].join("/")} #${c.taskId}]`.padEnd(16)
+      const indent = " ".repeat(tag.length)
+      const from = out.length
+      if (exact) {
+        // Exactly as written in the task — ready to copy and paste.
+        const lines = exact.split("\n")
+        // A bare { … } doesn't say what it belongs to.
+        if (/^[[{]/.test(exact)) out.push(`${tag}${c.key}:`, ...lines.map((l) => indent + l))
+        else out.push(tag + lines[0], ...lines.slice(1).map((l) => indent + l))
+      } else if (c.action === "remove") {
+        out.push(`${tag}${c.key}   (remove this key)`)
+      } else if (!c.value.trim()) {
+        out.push(`${tag}${c.key}   (no value given — see the task)`)
+      } else {
+        const f = formatKeyValue(c.value)
+        out.push(`${tag}${c.key} =${f.inline !== null ? ` ${f.inline}` : ""}   (not word for word — check the task)`, ...f.block.map((l) => indent + l))
+      }
+      const rev = explain && exact ? revisions?.byTask.get(c.taskId) : undefined
+      if (rev) out.push(...describeKeyChange(rev, c.key, exact!).map((l) => `${indent}^ ${l}`))
+      if (older.size) out.push(`${indent}! Newest value — ignore the older one in ${[...older].map((n) => `#${n}`).join(", ")}`)
+      if (out.length - from > 1) out.push("")
+    }
+    while (out[out.length - 1] === "") out.pop()
+    return out
+  }
+
+  /** Entries grouped by place; places that need exactly the same thing are listed together. */
+  const renderPlaces = (items: KeyChange[], explain = false): Array<{ heads: string[]; body: string[] }> => {
+    const groups = new Map<string, { head: string; items: KeyChange[] }>()
+    for (const c of items) {
+      const head = canon(c).heading
+      const g = groups.get(head.toLowerCase()) ?? { head, items: [] }
+      g.items.push(c)
+      groups.set(head.toLowerCase(), g)
+    }
+    const merged = new Map<string, { heads: string[]; body: string[] }>()
+    for (const g of [...groups.values()].sort((a, b) => a.head.localeCompare(b.head))) {
+      const body = renderEntries(g.items, explain)
+      const same = merged.get(body.join("\n"))
+      if (same) same.heads.push(g.head)
+      else merged.set(body.join("\n"), { heads: [g.head], body })
+    }
+    return [...merged.values()]
+  }
+  const placeLines = (items: KeyChange[]) =>
+    renderPlaces(items).flatMap((p) => [
+      ...p.heads.map((h, i) => `${i ? "  + same in: " : "> "}${h}`),
+      ...p.body,
+      "",
+    ])
+
+  const fresh: KeyChange[] = []
+  const old: KeyChange[] = []
+  const changedByTask = new Map<number, KeyChange[]>()
+  for (const c of latest.values()) {
+    if (!revisions?.byTask.has(c.taskId)) fresh.push(c)
+    else if (isOldKey(c, textById.get(c.taskId), revisions)) old.push(c)
+    else changedByTask.set(c.taskId, [...(changedByTask.get(c.taskId) ?? []), c])
+  }
 
   const LINE = "=".repeat(72)
-  const THIN = "-".repeat(72)
+  const title = (s: string) => [LINE, ` ${s}`, LINE, ""]
+  const since = revisions?.since ?? ""
   const out: string[] = [
     LINE,
     ` KEY CHANGES${rangeLabel ? `   ${rangeLabel.replace("_to_", "  ->  ")}` : ""}`,
-    ` ${latest.size} key${latest.size === 1 ? "" : "s"} in ${ordered.length} place${ordered.length === 1 ? "" : "s"}`,
     LINE,
-    " How to read:   [ADD #1367]  \"Name\": \"value\"",
-    "                 Keys are copied EXACTLY as written in the task — paste / replace as is.",
-    "                 A nested key shows its whole block (e.g. \"Azure\": { … }).",
-    "                 Lines marked (not word for word) were reworded — check the task.",
-    "                 ADD = new key   UPDATE = change an existing key   REMOVE = delete it",
-    "                 #1367 = the task to open for details",
-    " Same key changed in several tasks? Only the NEWEST value is listed.",
+    " Copied exactly as written in the task — paste / replace as is. #1367 = task number.",
+    " Same key in several tasks? Only the newest value is listed.",
+    ...(revised.length
+      ? [
+          "",
+          ` Last build taken as ${since} (start of your date range):`,
+          `   PART 1  New tasks      — created after it: apply everything`,
+          `   PART 2  Revised tasks  — ${revised.length} older task${revised.length === 1 ? "" : "s"} touched since: ONLY what changed`,
+          `   PART 3  Older keys     — of those tasks: skip if your last build has them`,
+        ]
+      : []),
+    ...(revisions?.unknown.length
+      ? ["", ` ! History not readable for ${revisions.unknown.map((n) => `#${n}`).join(", ")} — older task(s), listed in full as if new.`]
+      : []),
     "",
-    " WHERE TO APPLY",
   ]
-  ordered.forEach((g, i) => out.push(`   ${i + 1}. ${g.head}   (${g.items.length} key${g.items.length === 1 ? "" : "s"})`))
-  if (dbLines.length) out.push(`   ${ordered.length + 1}. DATABASE CHANGES   (${db?.sql.length ?? 0} SQL script${db?.sql.length === 1 ? "" : "s"}, at the end)`)
-  out.push("")
+  if (revised.length) out.push(...title("PART 1 — NEW TASKS"))
+  out.push(...(fresh.length ? placeLines(fresh) : [revised.length ? "No keys in new tasks." : "No key changes found.", ""]))
 
-  const textById = new Map(texts.map((t) => [t.id, t]))
-  const sourcesOf = (id: number): VerbatimSource[] => {
-    const t = textById.get(id)
-    return t ? verbatimSources(t) : []
-  }
-
-  ordered.forEach((g, i) => {
-    out.push(THIN, ` ${i + 1}. ${g.head}`, THIN)
-    /** Blocks already printed in this place, by task — several keys often share one block. */
-    const printed = new Map<string, string>()
-    for (const { id, c } of g.items.sort((a, b) => a.c.key.localeCompare(b.c.key))) {
-      const tag = `[${c.action === "add" ? "ADD" : c.action === "update" ? "UPDATE" : c.action === "remove" ? "REMOVE" : "SET"} #${c.taskId}]`
-      const pad = " ".repeat(Math.max(2, 16 - tag.length))
-      const indent = " ".repeat(tag.length + pad.length)
-      const exact = c.action === "remove" ? null : findVerbatim(sourcesOf(c.taskId), c.key, c.value)
-      if (exact) {
-        // Exactly as written in the task — ready to copy and paste.
-        const seen = printed.get(`${c.taskId}|${exact}`)
-        if (seen) {
-          out.push(`${tag}${pad}${c.key}   (in the "${seen}" block above)`)
-        } else if (!exact.includes("\n")) {
-          out.push(`${tag}${pad}${exact}`)
-        } else {
-          printed.set(`${c.taskId}|${exact}`, exact.split(/["':=\s]/).filter(Boolean)[0] ?? c.key)
-          out.push(`${tag}${pad}${c.key}   — copy as written in the task:`)
-          for (const l of exact.split("\n")) out.push(`${indent}${l}`)
-        }
-      } else if (c.action === "remove") {
-        out.push(`${tag}${pad}${c.key}   (remove this key)`)
-      } else if (!c.value.trim()) {
-        out.push(`${tag}${pad}${c.key} = (value not stated in the task)`)
-      } else {
-        const f = formatKeyValue(c.value)
-        if (f.inline !== null) {
-          out.push(`${tag}${pad}${c.key} = ${f.inline}   (not word for word — check the task)`)
-        } else {
-          out.push(`${tag}${pad}${c.key} =   (not word for word — check the task)`)
-          for (const l of f.block) out.push(`${indent}${l}`)
-        }
+  if (revised.length) {
+    out.push(...title(`PART 2 — REVISED TASKS   (only what changed since ${since})`))
+    const untouched: number[] = []
+    for (const t of revised) {
+      const rev = revisions!.byTask.get(t.id)!
+      const places = renderPlaces(changedByTask.get(t.id) ?? [], true)
+      const sql = (db?.sql ?? []).filter((q) => q.taskId === t.id && !isOldSql(q, t, revisions))
+      const texts = otherTextChanges(rev, [...places.flatMap((p) => p.body), ...sql.map((q) => sqlBody(q, t))])
+      if (!places.length && !sql.length && !rev.newFiles.length && !texts.length) {
+        untouched.push(t.id)
+        continue
       }
-      const older = olderByKey.get(id)
-      if (older?.length) {
-        out.push(`${indent}! Older task${older.length === 1 ? "" : "s"} ${older.map((n) => `#${n}`).join(", ")} had a different value — ignore ${older.length === 1 ? "it" : "them"}, this is the newest.`)
+      out.push(`#${t.id}  ${t.title.replace(/\s+/g, " ")}   (created ${dateOnly(t.createdDate)}, last change ${dateOnly(t.changedDate)})`)
+      const add = (l: string) => out.push(l ? `  ${l}` : "")
+      for (const p of places) {
+        p.heads.forEach((h, i) => add(`${i ? "  + same in: " : "> "}${h}`))
+        p.body.forEach(add)
       }
-      // Breathing room after multi-line entries; short one-liners stay tightly listed.
-      if (older?.length || /=$/.test(out[out.length - 1] ?? "") || out[out.length - 1]?.startsWith(indent)) out.push("")
+      for (const q of sql) add(`SQL:  ${sqlLabel(q)}   (text under DATABASE CHANGES)`)
+      const files = rev.newFiles.filter((f) => !sql.some((q) => q.source === "attachment" && q.name === f))
+      if (files.length) add(`New files:  ${files.join(", ")}`)
+      for (const c of texts) {
+        add(`${c.label}:`)
+        const lines = [...c.added.map((l) => `+ ${l}`), ...c.removed.map((l) => `- ${l}`)]
+        for (const l of lines.slice(0, MAX_TEXT_LINES)) add(`  ${l.length > 200 ? `${l.slice(0, 200)}…` : l}`)
+        if (lines.length > MAX_TEXT_LINES) add(`  … ${lines.length - MAX_TEXT_LINES} more lines — open the task`)
+      }
+      out.push("")
     }
-    if (out[out.length - 1] !== "") out.push("")
-  })
+    if (untouched.length) {
+      out.push(`Nothing new to apply (only status / assignee etc. changed): ${untouched.map((n) => `#${n}`).join(", ")}`, "")
+    }
+    if (old.length) {
+      out.push(...title(`PART 3 — OLDER KEYS OF THE REVISED TASKS   (there before ${since})`))
+      out.push(...placeLines(old))
+    }
+  }
   out.push(...dbLines)
   return out.join("\n")
 }
+
+/** Longest description / comment change shown in PART 2 before pointing to the task. */
+const MAX_TEXT_LINES = 12
+
+const sqlLabel = (q: SqlScript) =>
+  q.source === "attachment" ? `attached file ${q.name}` : `${q.kind}${q.name ? ` ${q.name}` : ""}`
 
 /** Scripts this short are shown in full in key-changes.txt; longer ones are listed by name. */
 const DB_INLINE_LINES = 25
@@ -1289,27 +1470,36 @@ const DB_INLINE_LINES = 25
  * written in the task; long ones (procedures, views) by name, full text in
  * sql-scripts.sql. SQL lines the readers may have missed are listed too.
  */
-function renderDatabaseSection(db: { sql: SqlScript[]; missed: Map<number, string[]> } | undefined, texts: PackTaskText[]): string[] {
+function renderDatabaseSection(
+  db: { sql: SqlScript[]; missed: Map<number, string[]> } | undefined,
+  texts: PackTaskText[],
+  revisions?: PackRevisions,
+): string[] {
   if (!db || (!db.sql.length && !db.missed.size)) return []
   const textById = new Map(texts.map((t) => [t.id, t]))
   const changed = (id: number) => textById.get(id)?.changedDate ?? ""
-  const THIN = "-".repeat(72)
-  const out: string[] = [THIN, " DATABASE CHANGES   (full text of every script is also in sql-scripts.sql)", THIN]
+  const LINE = "=".repeat(72)
+  const out: string[] = [LINE, " DATABASE CHANGES   (full text of every script is in sql-scripts.sql)", LINE, ""]
   const sorted = [...db.sql].sort((a, b) => changed(a.taskId).localeCompare(changed(b.taskId)) || a.taskId - b.taskId)
+  const old: string[] = []
+  const readOnly: string[] = []
   for (const q of sorted) {
     const t = textById.get(q.taskId)
-    const body = q.source === "attachment" ? q.sql.trim() : (t ? findSqlInTask(verbatimSources(t), q.sql)?.text : null) ?? q.sql.trim()
+    const body = sqlBody(q, t)
     const lines = body.split("\n")
-    const label = q.source === "attachment" ? `attached file ${q.name}` : `${q.kind}${q.name ? ` ${q.name}` : ""}`
-    const tag = `[SQL #${q.taskId}]`
-    if (lines.length <= DB_INLINE_LINES) {
-      out.push(`${tag}  ${label}:`)
-      for (const l of lines) out.push(l ? `    ${l}` : "")
-      out.push("")
-    } else {
-      out.push(`${tag}  ${label}   (${lines.length} lines — see sql-scripts.sql)`)
-    }
+    const line = `[SQL #${q.taskId}]  ${sqlLabel(q)}`
+    if (isOldSql(q, t, revisions)) old.push(line)
+    else if (q.kind === "query" && !/\b(insert|update|delete|alter|create|drop|merge|truncate|exec|execute|into)\b/i.test(body)) readOnly.push(line)
+    else if (lines.length <= DB_INLINE_LINES) out.push(`${line}:`, ...lines.map((l) => (l ? `    ${l}` : "")), "")
+    else out.push(`${line}   (${lines.length} lines — see sql-scripts.sql)`)
   }
+  const list = (head: string, items: string[]) => {
+    if (!items.length) return
+    if (out[out.length - 1] !== "") out.push("")
+    out.push(head, ...[...new Set(items)].map((l) => `   ${l}`))
+  }
+  list("SELECT only — changes nothing in the database:", readOnly)
+  list(`OLD — in the task before ${revisions?.since}; skip if your last build ran it:`, old)
   if (db.missed.size) {
     out.push("", " ! CHECK THESE TASKS — SQL in the task that is in none of the scripts above (copy from the task):")
     for (const [id, lines] of db.missed) {

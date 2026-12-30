@@ -27,6 +27,7 @@ export type { AzureClientAgent } from "./service"
 export {
   getClientAgents,
   getWorkItems,
+  getWorkItemBaseline,
   getWorkItemById,
   getWorkItemComments,
   getSummaryStats,

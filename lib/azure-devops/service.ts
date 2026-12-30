@@ -846,6 +846,64 @@ export async function getWorkItemComments(
   }
 }
 
+/** What a work item said at an earlier moment — used to list only what changed since. */
+export interface AzureWorkItemBaseline {
+  description: string
+  /** Ids of the files attached at that moment. */
+  attachmentIds: string[]
+  /** Comments that existed then, with the text they had then. */
+  comments: Array<{ id: number; date: string; text: string }>
+}
+
+/**
+ * The work item as it was at `asOf`: description, attached files and
+ * comments (edited comments are returned with their old text). Throws when
+ * the history can't be read, so callers never mistake "unknown" for
+ * "nothing there before".
+ */
+export async function getWorkItemBaseline(id: number, asOf: string): Promise<AzureWorkItemBaseline> {
+  let config
+  try {
+    config = getAzureConfig()
+  } catch (err) {
+    if (err instanceof AzureConfigError) throw new AzureApiError(err.message, 501, "config", null)
+    throw err
+  }
+  const client = getClient()
+  const cutoff = Date.parse(asOf)
+  const then = mapWorkItem(await client.getWorkItemAsOf(id, asOf), config.organization, config.project)
+
+  const comments: AzureWorkItemBaseline["comments"] = []
+  for (let page = 1; page <= 25; page++) {
+    const batch = await getWorkItemComments(id, { page, pageSize: 200 })
+    for (const c of batch.items) {
+      if (!c.createdDate || Date.parse(c.createdDate) >= cutoff) continue
+      let text = c.text
+      if (c.modifiedDate && Date.parse(c.modifiedDate) >= cutoff) {
+        // Edited since: use the last version saved before the cutoff.
+        const res = (await client.getCommentVersions(id, c.id)) as { value?: unknown[] } | unknown[]
+        const versions = (Array.isArray(res) ? res : (res?.value ?? [])) as Array<{
+          text?: string
+          version?: number
+          createdDate?: string
+          modifiedDate?: string
+        }>
+        const old = versions
+          .filter((v) => Date.parse(v.modifiedDate ?? v.createdDate ?? "") < cutoff)
+          .sort((a, b) => (b.version ?? 0) - (a.version ?? 0))[0]
+        text = old ? (mapComment({ id: c.id, text: old.text })?.text ?? "") : ""
+      }
+      comments.push({ id: c.id, date: c.createdDate, text })
+    }
+    if (!batch.hasMore) break
+  }
+  return {
+    description: then.description ?? "",
+    attachmentIds: (then.attachments ?? []).map((a) => a.id),
+    comments,
+  }
+}
+
 // --- Clients (agents in the organization's agent pools) ------------------
 
 /** A client = a self-hosted Azure Pipelines agent installed for that client. */

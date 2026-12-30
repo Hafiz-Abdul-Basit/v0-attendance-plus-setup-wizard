@@ -110,6 +110,24 @@ function snippetsFor(text: string, name: string, value: string): string[] {
   return out
 }
 
+/**
+ * The key as written in the LATEST source that has it, whatever its value
+ * (nested keys: the whole top-level block). `value` only helps to end an
+ * unquoted value at the right place.
+ */
+export function keySnippets(sources: VerbatimSource[], key: string, value: string): string[] {
+  const segs = key.split(/\s*(?::|>|›|\/)\s*/).map((s) => s.trim()).filter(Boolean)
+  if (!segs.length) return []
+  const ordered = [...sources].sort((a, b) => (b.date || "").localeCompare(a.date || ""))
+  for (const name of new Set([segs[0], key, segs[segs.length - 1]])) {
+    for (const src of ordered) {
+      const found = snippetsFor(plainText(src.text), name, value)
+      if (found.length) return found
+    }
+  }
+  return []
+}
+
 /** Drop blank lines (HTML often doubles them) and the common indent; trim line ends and a trailing comma. */
 function tidy(s: string): string {
   const lines = s.split("\n").map((l) => l.replace(/\s+$/, "")).filter((l) => l.trim() !== "")
