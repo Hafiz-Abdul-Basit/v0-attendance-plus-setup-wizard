@@ -7,7 +7,7 @@
  * cutoff (GET /api/azure-tasks/[id]/baseline), "now" is what the pack read.
  * When in doubt something counts as NEW — a real change is never hidden.
  */
-import { keySnippets, plainText, type VerbatimSource } from "./verbatim"
+import { plainText, sameSetting, type VerbatimSource } from "./verbatim"
 
 export interface TaskBaseline {
   description: string
@@ -62,7 +62,7 @@ export function buildRevision(
     added.push(...change.added)
   }
   note("Description", now.description, base.description)
-  for (const c of now.comments) {
+  for (const c of [...now.comments].sort((a, b) => a.date.localeCompare(b.date))) {
     const old = c.id === undefined ? undefined : oldComments.get(c.id)
     note(`${old === undefined ? "Comment" : "Edited comment"} ${c.date.slice(0, 10)} (${c.author})`, c.text, old ?? "")
   }
@@ -83,11 +83,14 @@ export function buildRevision(
 /**
  * True when the task already said exactly this before the cutoff.
  * `exact` is the key as written in the task now (null = not word for word).
+ * `severalPlaces`: the task sets this key to this value in more than one
+ * app / section, so finding it before doesn't prove it was there for THIS one.
  */
-export function keyWasThere(rev: TaskRevision, key: string, value: string, exact: string | null): boolean {
+export function keyWasThere(rev: TaskRevision, key: string, value: string, exact: string | null, severalPlaces = false): boolean {
   if (exact) {
     const want = squeeze(exact)
-    if (keySnippets(rev.before, key, value).some((s) => squeeze(s) === want)) return true
+    if (severalPlaces && squeeze(rev.addedText).includes(want)) return false
+    if (sameSetting(rev.before, exact, value).some((s) => squeeze(s) === want)) return true
     // A bare { … } block has no name in front of it: look for the block itself.
     return /^[[{]/.test(exact) && rev.before.some((s) => squeeze(plainText(s.text)).includes(want))
   }
@@ -131,9 +134,14 @@ function pathsOf(snippet: string): Map<string, string> | null {
   return out
 }
 
-/** What is different from before, in words; empty when the key is simply new. */
-export function describeKeyChange(rev: TaskRevision, key: string, exact: string): string[] {
-  const old = keySnippets(rev.before, key, "").pop()
+/**
+ * What is different from before, in words; empty when the key is simply new.
+ * `others`: the task's other current settings — an old value that is still
+ * valid for another app isn't what this one "was".
+ */
+export function describeKeyChange(rev: TaskRevision, exact: string, others: string[]): string[] {
+  const still = new Set(others.map(squeeze))
+  const old = sameSetting(rev.before, exact, "").filter((s) => !still.has(squeeze(s))).pop()
   if (!old) return []
   if (!old.includes("\n") && !exact.includes("\n")) return [`was: ${old}`]
   const a = pathsOf(old)

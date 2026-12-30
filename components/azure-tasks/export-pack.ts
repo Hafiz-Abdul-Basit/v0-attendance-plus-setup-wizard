@@ -986,6 +986,7 @@ export function renderChecklist(a: {
   }
   const latestTaskByKey = new Map(a.conflicts.map((c) => [c.id, c.latestTaskId]))
   const conflictByKey = new Map(a.conflicts.map((c) => [c.id, c]))
+  const wasThere = oldKeys(a.keyChanges, a.texts, a.revisions)
   let listed = 0
   for (const t of ordered) {
     const keys = a.keyChanges.filter((c) => c.taskId === t.id)
@@ -1019,7 +1020,7 @@ export function renderChecklist(a: {
             : win !== undefined && win.trim() !== mine.trim()
               ? "   (older value — a later comment in this task changed it; skip)"
               : ""
-        const head = `      [ ] ${isOldKey(c, t, a.revisions) ? OLD : ""}${c.action.toUpperCase()}  ${where} >`
+        const head = `      [ ] ${wasThere.has(c) ? OLD : ""}${c.action.toUpperCase()}  ${where} >`
         const exact = c.action === "remove" ? null : findVerbatim(sources, c.key, c.value)
         if (!exact) {
           const reworded = c.action === "remove" || !c.value.trim() ? "" : "   (not word for word — check the task)"
@@ -1199,12 +1200,22 @@ function isOldSql(q: SqlScript, t: PackTaskText | undefined, revisions?: PackRev
   return rev ? sqlWasThere(rev, sqlBody(q, t)) : false
 }
 
-/** Key of a revised task that was already there, unchanged, before the last build. */
-function isOldKey(c: KeyChange, t: PackTaskText | undefined, revisions?: PackRevisions): boolean {
-  const rev = revisions?.byTask.get(c.taskId)
-  if (!rev) return false
-  const exact = c.action === "remove" || !t ? null : findVerbatim(verbatimSources(t), c.key, c.value)
-  return keyWasThere(rev, c.key, c.action === "remove" ? "" : c.value, exact)
+/** Keys of revised tasks that were already there, unchanged, before the last build. */
+function oldKeys(changes: KeyChange[], texts: PackTaskText[], revisions?: PackRevisions): Set<KeyChange> {
+  const out = new Set<KeyChange>()
+  if (!revisions?.byTask.size) return out
+  const textById = new Map(texts.map((t) => [t.id, t]))
+  const same = (c: KeyChange) => `${c.taskId}|${c.key.split(":").pop()}|${c.value}`.toLowerCase()
+  const places = new Map<string, Set<string>>()
+  for (const c of changes) places.set(same(c), (places.get(same(c)) ?? new Set<string>()).add(canon(c).heading.toLowerCase()))
+  for (const c of changes) {
+    const rev = revisions.byTask.get(c.taskId)
+    const t = textById.get(c.taskId)
+    if (!rev) continue
+    const exact = c.action === "remove" || !t ? null : findVerbatim(verbatimSources(t), c.key, c.value)
+    if (keyWasThere(rev, c.key, c.action === "remove" ? "" : c.value, exact, places.get(same(c))!.size > 1)) out.add(c)
+  }
+  return out
 }
 
 /**
@@ -1213,9 +1224,8 @@ function isOldKey(c: KeyChange, t: PackTaskText | undefined, revisions?: PackRev
  * task's date but not the age of its keys).
  */
 function dropOldVersions(changes: KeyChange[], texts: PackTaskText[], revisions: PackRevisions): KeyChange[] {
-  if (!revisions.byTask.size) return changes
-  const textById = new Map(texts.map((t) => [t.id, t]))
-  const old = new Set(changes.filter((c) => isOldKey(c, textById.get(c.taskId), revisions)))
+  const old = oldKeys(changes, texts, revisions)
+  if (!old.size) return changes
   const fresh = new Set(changes.filter((c) => !old.has(c)).map(keyId))
   return changes.filter((c) => !old.has(c) || !fresh.has(keyId(c)))
 }
@@ -1346,7 +1356,7 @@ export function renderKeyChangesTxt(
         out.push(`${tag}${c.key} =${f.inline !== null ? ` ${f.inline}` : ""}   (not word for word — check the task)`, ...f.block.map((l) => indent + l))
       }
       const rev = explain && exact ? revisions?.byTask.get(c.taskId) : undefined
-      if (rev) out.push(...describeKeyChange(rev, c.key, exact!).map((l) => `${indent}^ ${l}`))
+      if (rev) out.push(...describeKeyChange(rev, exact!, changes.filter((o) => o.taskId === c.taskId && o !== c).flatMap((o) => exactOf(o) ?? [])).map((l) => `${indent}^ ${l}`))
       if (older.size) out.push(`${indent}! Newest value — ignore the older one in ${[...older].map((n) => `#${n}`).join(", ")}`)
       if (out.length - from > 1) out.push("")
     }
@@ -1381,10 +1391,11 @@ export function renderKeyChangesTxt(
 
   const fresh: KeyChange[] = []
   const old: KeyChange[] = []
+  const wasThere = oldKeys(changes, texts, revisions)
   const changedByTask = new Map<number, KeyChange[]>()
   for (const c of latest.values()) {
     if (!revisions?.byTask.has(c.taskId)) fresh.push(c)
-    else if (isOldKey(c, textById.get(c.taskId), revisions)) old.push(c)
+    else if (wasThere.has(c)) old.push(c)
     else changedByTask.set(c.taskId, [...(changedByTask.get(c.taskId) ?? []), c])
   }
 
@@ -1437,9 +1448,10 @@ export function renderKeyChangesTxt(
       if (files.length) add(`New files:  ${files.join(", ")}`)
       for (const c of texts) {
         add(`${c.label}:`)
-        const lines = [...c.added.map((l) => `+ ${l}`), ...c.removed.map((l) => `- ${l}`)]
-        for (const l of lines.slice(0, MAX_TEXT_LINES)) add(`  ${l.length > 200 ? `${l.slice(0, 200)}…` : l}`)
-        if (lines.length > MAX_TEXT_LINES) add(`  … ${lines.length - MAX_TEXT_LINES} more lines — open the task`)
+        // New text is always complete; of deleted text a few lines are enough.
+        for (const l of c.added) add(`  + ${l}`)
+        for (const l of c.removed.slice(0, MAX_REMOVED_LINES)) add(`  - ${l}`)
+        if (c.removed.length > MAX_REMOVED_LINES) add(`  - … and ${c.removed.length - MAX_REMOVED_LINES} more deleted lines`)
       }
       out.push("")
     }
@@ -1455,8 +1467,8 @@ export function renderKeyChangesTxt(
   return out.join("\n")
 }
 
-/** Longest description / comment change shown in PART 2 before pointing to the task. */
-const MAX_TEXT_LINES = 12
+/** Deleted description / comment lines shown per change in PART 2. */
+const MAX_REMOVED_LINES = 5
 
 const sqlLabel = (q: SqlScript) =>
   q.source === "attachment" ? `attached file ${q.name}` : `${q.kind}${q.name ? ` ${q.name}` : ""}`
@@ -1496,7 +1508,13 @@ function renderDatabaseSection(
   const list = (head: string, items: string[]) => {
     if (!items.length) return
     if (out[out.length - 1] !== "") out.push("")
-    out.push(head, ...[...new Set(items)].map((l) => `   ${l}`))
+    out.push(
+      head,
+      ...[...new Set(items)].map((l) => {
+        const n = items.filter((x) => x === l).length
+        return `   ${l}${n > 1 ? `   (${n} scripts)` : ""}`
+      }),
+    )
   }
   list("SELECT only — changes nothing in the database:", readOnly)
   list(`OLD — in the task before ${revisions?.since}; skip if your last build ran it:`, old)
